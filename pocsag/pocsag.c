@@ -213,10 +213,11 @@ static uint16_t pack_u16_le(uint8_t b0, uint8_t b1, uint16_t xor_mask)
 void pocsag_pack_tx_words(uint16_t out[POCSAG_TX_FIFO_WORDS],
                           const uint32_t batch[POCSAG_BATCH_WORDS], uint8_t pol)
 {
-	uint16_t inv = (pol == POCSAG_POL_INV) ? 0xFFFFu : 0x0000u;
+	/* BK4819 2-FSK TX maps 1 -> +dev, 0 -> -dev; ITU-R M.584-2 NORM maps 0 -> +4.5 kHz, 1 -> -4.5 kHz. */
+	uint16_t inv = (pol == POCSAG_POL_NORM) ? 0xFFFFu : 0x0000u;
 	uint8_t k = 0;
 
-	/* 28 words (56 bytes = 448 bits) of 0xAA preamble (after 16 B hw preamble + 4 B hw sync 0xAAAA = 608 bits) */
+	/* 28 words (56 bytes = 448 bits) of alternating preamble (after 16 B hw preamble + 4 B hw sync = 608 bits) */
 	for (uint8_t i = 0; i < POCSAG_TX_PRE_WORDS; i++)
 		out[k++] = (uint16_t)(0xAAAAu ^ inv);
 
@@ -271,6 +272,26 @@ void pocsag_unpack_rx_words(uint32_t batch[POCSAG_BATCH_WORDS],
 		for (uint8_t i = 0; i < POCSAG_BATCH_WORDS; i++)
 			batch[i] = alt[i];
 	}
+}
+
+static uint8_t popcnt32(uint32_t v)
+{
+	uint8_t c = 0;
+	while (v) {
+		v &= v - 1u;
+		c++;
+	}
+	return c;
+}
+
+bool pocsag_sync_match(uint16_t w0, uint16_t w1, uint8_t pol)
+{
+	uint16_t inv = (pol == POCSAG_POL_INV) ? 0xFFFFu : 0x0000u;
+	uint16_t a = (uint16_t)(w0 ^ inv);
+	uint16_t b = (uint16_t)(w1 ^ inv);
+
+	return popcnt32(unpack_cw_lohi(a, b) ^ POCSAG_SYNC) <= 2u ||
+	       popcnt32(unpack_cw_hilo(a, b) ^ POCSAG_SYNC) <= 2u;
 }
 
 void pocsag_decode_num(const uint32_t *msg_cw, uint8_t n_words, char *out, uint8_t max_len)
@@ -425,17 +446,35 @@ bool pocsag_clone_matches(const PocsagMsg_t *m, const char *text)
 	return true;
 }
 
-int pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t *m)
+bool pocsag_msg_same(const PocsagMsg_t *a, const PocsagMsg_t *b)
+{
+	if (a->ric != b->ric || a->func != b->func || a->type != b->type || a->n_words != b->n_words)
+		return false;
+	for (uint8_t i = 0; i < a->n_words; i++)
+		if (a->msg_cw[i] != b->msg_cw[i])
+			return false;
+	return true;
+}
+
+int pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t *m,
+                   uint32_t now_ms, bool *is_dup)
 {
 	int old = -1;
 	uint8_t i, cnt = 1, from;
+	bool dup = false;
 
-	for (i = 0; i < *n; i++)
+	for (i = 0; i < *n; i++) {
 		if (log[i].ric == m->ric) {
 			old = (int)i;
-			cnt = (uint8_t)(log[i].count < 255u ? log[i].count + 1u : 255u);
+			if (pocsag_msg_same(&log[i], m) && (uint32_t)(now_ms - log[i].rx_ms) <= POCSAG_DEDUP_MS) {
+				dup = true;
+				cnt = log[i].count;
+			} else {
+				cnt = (uint8_t)(log[i].count < 255u ? log[i].count + 1u : 255u);
+			}
 			break;
 		}
+	}
 	if (old < 0) {
 		if (*n < max)
 			(*n)++;
@@ -443,10 +482,12 @@ int pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t 
 	} else {
 		from = (uint8_t)old;
 	}
-	for (i = from; i > 0u; i--) {
+	for (i = from; i > 0u; i--)
 		memcpy(&log[i], &log[i - 1u], sizeof *log);
-	}
 	log[0] = *m;
+	log[0].rx_ms = now_ms;
 	log[0].count = cnt;
+	if (is_dup)
+		*is_dup = dup;
 	return old;
 }

@@ -13,8 +13,9 @@
 #define POCSAG_BATCH_WORDS  16u
 #define POCSAG_MAX_MSG_CW   12u
 #define POCSAG_MAX_TEXT     64u
+#define POCSAG_DEDUP_MS     15000u /* treat identical repeat for same RIC within 15 s as 1 page */
 
-#define POCSAG_TX_PRE_WORDS 28u  /* 56 bytes in FIFO + 16 B hw preamble + 4 B hw sync(0xAAAA) = 608 bits >= 576 */
+#define POCSAG_TX_PRE_WORDS 28u  /* 56 bytes in FIFO + 16 B hw preamble + 4 B hw sync = 608 bits >= 576 */
 #define POCSAG_TX_FIFO_WORDS (POCSAG_TX_PRE_WORDS + 2u + POCSAG_BATCH_WORDS * 2u) /* 62 words = 124 bytes */
 
 enum {
@@ -76,13 +77,17 @@ uint8_t  pocsag_addr_func(uint32_t cw);
 uint8_t  pocsag_encode_batch(uint32_t batch[POCSAG_BATCH_WORDS], uint32_t ric, uint8_t func,
                              uint8_t type, const char *text);
 
-/* Pack 16-codeword batch into 62 16-bit BK4819 TX FIFO words (preamble + sync + batch). */
+/* Pack 16-codeword batch into 62 16-bit BK4819 TX FIFO words (preamble + sync + batch).
+ * Note: BK4819 2-FSK TX maps bit 1 -> +dev, 0 -> -dev, which is inverted vs ITU-R M.584-2 NORM. */
 void     pocsag_pack_tx_words(uint16_t out[POCSAG_TX_FIFO_WORDS],
                               const uint32_t batch[POCSAG_BATCH_WORDS], uint8_t pol);
 
 /* Unpack 32 16-bit BK4819 RX FIFO words into 16 32-bit codewords (auto-detects lo-hi vs hi-lo). */
 void     pocsag_unpack_rx_words(uint32_t batch[POCSAG_BATCH_WORDS],
                                 const uint16_t raw[POCSAG_BATCH_WORDS * 2u], uint8_t pol);
+
+/* True when 2 raw RX FIFO words match POCSAG_SYNC (<= 2 bit errors, lo-hi or hi-lo). */
+bool     pocsag_sync_match(uint16_t w0, uint16_t w1, uint8_t pol);
 
 /* Decode numeric (4-bit BCD) or alphanumeric (7-bit ASCII) from raw message codewords. */
 void     pocsag_decode_num(const uint32_t *msg_cw, uint8_t n_words, char *out, uint8_t max_len);
@@ -94,9 +99,15 @@ uint8_t  pocsag_raw_batch(uint32_t batch[POCSAG_BATCH_WORDS], uint32_t ric, uint
 /* True when re-encoding text with m's RIC/func/type gives the same address + message codewords bit for bit. */
 bool     pocsag_clone_matches(const PocsagMsg_t *m, const char *text);
 
-/* Log grouping: a message for a RIC already in log[] replaces that row, its count goes up and it moves to
- * index 0; a new RIC is inserted at 0 (the oldest dropped when full). Returns the row's old index, or -1. */
-int      pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t *m);
+/* True when two messages have identical RIC, func, type, and message codewords. */
+bool     pocsag_msg_same(const PocsagMsg_t *a, const PocsagMsg_t *b);
+
+/* Log grouping with 2-repeat deduplication within POCSAG_DEDUP_MS:
+ * Identical repeat for an existing RIC within POCSAG_DEDUP_MS refreshes rx_ms and moves the row to 0
+ * without incrementing count (*is_dup = true). Otherwise increments count and sets *is_dup = false.
+ * Returns the row's old index, or -1 if newly inserted. */
+int      pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t *m,
+                        uint32_t now_ms, bool *is_dup);
 
 /* Stateful RX batch processor: emits completed messages via callback. */
 void     pocsag_rx_init(PocsagRx_t *rx);

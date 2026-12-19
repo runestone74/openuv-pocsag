@@ -19,7 +19,7 @@ void  free(void *p);
 #include "store.h"
 
 #define APP_MODE    1
-#define APP_VERSION "1.3"
+#define APP_VERSION "1.4"
 #define APP_SYSTEM  "1.0.22"
 #define APP_NEEDS   "gAppMode"
 #define APP_WARN    "POCSAG RX/TX pager tool. Use BENCH/LOW power and amateur bands (439.9875 MHz) for TX."
@@ -32,8 +32,12 @@ void  free(void *p);
 #define RX_FLAGS     (FLAG_SYNC | FLAG_FULL | FLAG_DONE)
 #define TX_DONE      (1u << 15)
 
-#define LOG_MAX      16u
-#define RX_TIMEOUT   600u /* ms before flushing partial/ended batch */
+#define LOG_MAX       16u
+#define RX_TIMEOUT    600u  /* ms before flushing partial/ended batch */
+#define RX_CAP_BYTES  2048u /* 11-bit BK4819v3 REG_5D max = 1024 words = up to 30 consecutive batches */
+#define RX_CAP_WORDS  (RX_CAP_BYTES / 2u)
+#define RX_FULL_WORDS 2u    /* RX FIFO almost-full threshold (2 words = 4 bytes = 1 codeword) */
+#define RX_FIFO_DEPTH 8u    /* BK4819 physical RX FIFO depth in 16-bit words */
 
 enum {
 	VIEW_LOG = 0,
@@ -93,10 +97,13 @@ typedef struct {
 	uint8_t       in_len;
 	uint8_t       in_max;
 
-	/* BK4819 RX FIFO state */
+	/* BK4819 RX FIFO state (multi-batch streaming) */
 	uint16_t      rx_raw[POCSAG_BATCH_WORDS * 2u];
 	uint8_t       rx_n;
+	uint16_t      rx_total;
+	bool          rx_sync;
 	bool          rx_in;
+	bool          beep_pend;
 	uint16_t      rx_ms;
 	uint16_t      syncs;
 	uint16_t      rx_count;
@@ -240,24 +247,28 @@ static void rx_restart(Work *w)
 	BK4819_WriteRegister(BK4819_REG_59, 0x1008u); /* RX enable + 32-bit sync */
 	w->rx_in = false;
 	w->rx_n = 0;
+	w->rx_total = 0;
+	w->rx_sync = false;
 }
 
-/* direct 2-FSK, no CRC, FIFO almost full at 2 words; sync word and packet length in bytes */
-static void modem_set(uint8_t baud, uint32_t sync, uint8_t len)
+/* direct 2-FSK, no CRC, FIFO almost full at RX_FULL_WORDS; len in bytes (1..2048), 11-bit REG_5D = len - 1 */
+static void modem_set(uint8_t baud, uint32_t sync, uint16_t len)
 {
+	uint16_t n = (uint16_t)((len - 1u) & 0x7FFu);
+
 	BK4819_WriteRegister(BK4819_REG_70, 0x00E0u);
 	BK4819_WriteRegister(BK4819_REG_72, pocsag_reg72(baud));
 	BK4819_WriteRegister(BK4819_REG_58, baud == POCSAG_BAUD_2400 ? 0x0309u : 0x0301u);
 	BK4819_WriteRegister(BK4819_REG_5A, (uint16_t)(sync >> 16));
 	BK4819_WriteRegister(BK4819_REG_5B, (uint16_t)sync);
 	BK4819_WriteRegister(BK4819_REG_5C, 0x5625u);
-	BK4819_WriteRegister(BK4819_REG_5D, (uint16_t)((uint16_t)len << 8));
-	BK4819_WriteRegister(BK4819_REG_5E, (uint16_t)((64u << 3) | 2u));
+	BK4819_WriteRegister(BK4819_REG_5D, (uint16_t)(((n & 0xFFu) << 8) | ((n >> 8) << 5)));
+	BK4819_WriteRegister(BK4819_REG_5E, (uint16_t)((64u << 3) | RX_FULL_WORDS));
 }
 
 static void rx_arm(Work *w)
 {
-	modem_set(w->st.baud, w->st.pol ? POCSAG_SYNC_INV : POCSAG_SYNC, (uint8_t)(POCSAG_BATCH_WORDS * 4u));
+	modem_set(w->st.baud, w->st.pol ? POCSAG_SYNC_INV : POCSAG_SYNC, RX_CAP_BYTES);
 	BK4819_WriteRegister(BK4819_REG_3F, (uint16_t)(BK4819_ReadRegister(BK4819_REG_3F) | RX_FLAGS));
 	rx_restart(w);
 }
@@ -265,7 +276,8 @@ static void rx_arm(Work *w)
 static bool rx_armed(void)
 {
 	return (BK4819_ReadRegister(BK4819_REG_3F) & RX_FLAGS) == RX_FLAGS &&
-	       (BK4819_ReadRegister(BK4819_REG_58) & 1u) != 0u;
+	       (BK4819_ReadRegister(BK4819_REG_58) & 1u) != 0u &&
+	       (BK4819_ReadRegister(BK4819_REG_70) & 0x0080u) != 0u;
 }
 
 static void tune_preset(Work *w)
@@ -295,14 +307,16 @@ static void on_pocsag_msg(const PocsagMsg_t *msg, void *ctx)
 	if (!pocsag_filter_match(&w->st, msg->ric))
 		return;
 
-	/* One row per RIC: repeats update the row, count it and move it to the top */
-	int old = pocsag_log_put(w->log, &w->log_n, LOG_MAX, msg);
-	w->log[0].rx_ms = gAppsUptimeMs;
+	/* One row per RIC; identical repeats within 15 s refresh timestamp without recounting or double-beeping */
+	bool dup = false;
+	int old = pocsag_log_put(w->log, &w->log_n, LOG_MAX, msg, gAppsUptimeMs, &dup);
 	if (old == (int)w->log_sel)
 		w->log_sel = 0;
 	else if ((old < 0 || old > (int)w->log_sel) && w->log_sel + 1u < w->log_n)
 		w->log_sel++;
 	w->redraw = true;
+	if (dup)
+		return;
 
 	/* Wake screen / LED / envelope */
 	APP_Notify();
@@ -320,9 +334,9 @@ static void on_pocsag_msg(const PocsagMsg_t *msg, void *ctx)
 		APP_ModeSay(banner, COLOR_RX);
 	}
 
-	/* Optional pager alert beep */
+	/* Defer alert beep until RX burst ends so BK4819 beep never interrupts Batch 2+ */
 	if (w->st.beep_on)
-		RADIO_Beep(1800u, 70u);
+		w->beep_pend = true;
 }
 
 static void rx_poll(Work *w)
@@ -340,22 +354,53 @@ static void rx_poll(Work *w)
 		w->syncs++;
 		w->rx_in = true;
 		w->rx_n = 0;
+		w->rx_total = 0;
+		w->rx_sync = false;
 		w->rx_ms = RX_TIMEOUT;
 		w->redraw = true;
 	}
 	if (f & (FLAG_FULL | FLAG_DONE)) {
-		uint8_t want = (f & FLAG_DONE) ? (uint8_t)(POCSAG_BATCH_WORDS * 2u) : (uint8_t)(w->rx_n + 2u);
-		if (want > POCSAG_BATCH_WORDS * 2u)
-			want = (uint8_t)(POCSAG_BATCH_WORDS * 2u);
-		while (w->rx_n < want)
-			w->rx_raw[w->rx_n++] = BK4819_ReadRegister(BK4819_REG_5F);
-		w->rx_in = true;
-		w->rx_ms = RX_TIMEOUT;
-		if (w->rx_n >= POCSAG_BATCH_WORDS * 2u) {
-			uint32_t batch[POCSAG_BATCH_WORDS];
-			pocsag_unpack_rx_words(batch, w->rx_raw, w->st.pol);
-			rx_restart(w);
-			pocsag_rx_batch(&w->rx_dec, batch, gVfo.freq, w->st.baud, w->st.pol, on_pocsag_msg, w);
+		uint16_t rem = w->rx_total < RX_CAP_WORDS ? (uint16_t)(RX_CAP_WORDS - w->rx_total) : 0u;
+		uint8_t nread = (f & FLAG_DONE)
+			? (uint8_t)(rem < RX_FIFO_DEPTH ? rem : RX_FIFO_DEPTH)
+			: (uint8_t)(rem < RX_FULL_WORDS ? rem : RX_FULL_WORDS);
+		bool restarted = false;
+
+		while (nread--) {
+			uint16_t wd = BK4819_ReadRegister(BK4819_REG_5F);
+			w->rx_total++;
+			w->rx_raw[w->rx_n++] = wd;
+			if (!w->rx_sync) {
+				if (w->rx_n >= POCSAG_BATCH_WORDS * 2u) {
+					uint32_t batch[POCSAG_BATCH_WORDS];
+					pocsag_unpack_rx_words(batch, w->rx_raw, w->st.pol);
+					pocsag_rx_batch(&w->rx_dec, batch, gVfo.freq, w->st.baud, w->st.pol, on_pocsag_msg, w);
+					w->rx_n = 0;
+					w->rx_sync = true;
+				}
+			} else if (w->rx_n >= 2u) {
+				if (pocsag_sync_match(w->rx_raw[0], w->rx_raw[1], w->st.pol)) {
+					w->syncs++;
+					w->rx_sync = false;
+					w->rx_n = 0;
+					w->rx_ms = RX_TIMEOUT;
+					w->redraw = true;
+				} else {
+					pocsag_rx_flush(&w->rx_dec, on_pocsag_msg, w);
+					rx_restart(w);
+					restarted = true;
+					break;
+				}
+			}
+		}
+		if (!restarted) {
+			if ((f & FLAG_DONE) || w->rx_total >= RX_CAP_WORDS) {
+				pocsag_rx_flush(&w->rx_dec, on_pocsag_msg, w);
+				rx_restart(w);
+			} else {
+				w->rx_in = true;
+				w->rx_ms = RX_TIMEOUT;
+			}
 		}
 	}
 	if (w->rx_in || w->rx_dec.in_msg) {
@@ -366,6 +411,10 @@ static void rx_poll(Work *w)
 		} else {
 			w->rx_ms = (uint16_t)(w->rx_ms - gAppTickMs);
 		}
+	}
+	if (!w->rx_in && w->beep_pend) {
+		w->beep_pend = false;
+		RADIO_Beep(1800u, 70u);
 	}
 }
 
@@ -419,13 +468,10 @@ static void do_tx(Work *w)
 		return;
 	}
 
-	/* Ultra-low bench power: scale calibrated LOW PA bias down to 1/4 with minimal gain */
+	/* Minimal bench power: keep calibrated LOW PA bias above turn-on, PACTL=1 (bit 7), min PA Gain1/2 (0) */
 	if (w->st.tx_power == POCSAG_PWR_BENCH) {
 		uint16_t r36 = BK4819_ReadRegister(BK4819_REG_36);
-		uint8_t bias = (uint8_t)((r36 >> 8) / 4u);
-		if (bias < 1u)
-			bias = 1u;
-		BK4819_WriteRegister(BK4819_REG_36, (uint16_t)(((uint16_t)bias << 8) | 0x50u));
+		BK4819_WriteRegister(BK4819_REG_36, (uint16_t)((r36 & 0xFF00u) | 0xC0u));
 	}
 
 	/* Mute mic and configure flat 2-FSK deviation (~4.5 kHz) */
@@ -435,7 +481,8 @@ static void do_tx(Work *w)
 	BK4819_WriteRegister(REG_40, (uint16_t)((r40 & 0xF000u) | 1300u));
 	BK4819_WriteRegister(REG_2B, 5u);
 
-	modem_set(w->st.baud, w->st.pol ? 0x55555555u : 0xAAAAAAAAu, (uint8_t)(POCSAG_TX_FIFO_WORDS * 2u));
+	/* BK4819 2-FSK TX is inverted vs POCSAG NORM: 0x55555555 for NORM, 0xAAAAAAAA for INV */
+	modem_set(w->st.baud, w->st.pol ? 0xAAAAAAAAu : 0x55555555u, (uint16_t)(POCSAG_TX_FIFO_WORDS * 2u));
 
 	SYSTEM_DelayMs(25);
 	BK4819_WriteRegister(BK4819_REG_59, 0xC0F8u); /* clear TX+RX FIFO, 16 B hw preamble, 32-bit sync */
@@ -496,8 +543,6 @@ static void draw_log(const Work *w)
 			char txt[16];
 			o = line;
 			*o++ = (idx == w->log_sel) ? '>' : ' ';
-			o = put_clock(o, m->rx_ms, false);
-			*o++ = ' ';
 			o = put_u32_pad(o, m->ric, 7);
 			*o++ = ' ';
 			if (m->count > 1u) {
@@ -725,7 +770,7 @@ static uint32_t parse_u32(const char *s)
 
 /* ---- A/B manual: one packed string, 9 lines a page ---- */
 static const char HELP[] =
-	"RX LOG\nTIME RIC XN MSG\nMENU DETAIL\n1 VFO/SE1/SE2/DAP\n2 TX  3 FAVORITES\n4 BAUD 5 POLARITY\n6 ALL/FILTER\n7 BEEP  8 BG\n0 CLEAR\n"
+	"RX LOG\nRIC [XN] MESSAGE\nMENU DETAIL\n1 VFO/SE1/SE2/DAP\n2 TX  3 FAVORITES\n4 BAUD 5 POLARITY\n6 ALL/FILTER\n7 BEEP  8 BG\n0 CLEAR\n"
 	"DETAIL\nUPTIME, AGE, HEX\n* NUM/ALPHA\n1 SAVE FAV+MSG\n2 CLONE TO TX\nTX 0: RAW/RE-ENC\nEXACT MATCH = 1:1\n\n\n"
 	"FAVORITES (8)\nMENU FILTER ID\n1 ADD RIC\n2 TX WITH SAVED MSG\n  (LAST 2 MSGS)\n6 ALL/FILTER\n0 DELETE\n\n\n"
 	"TX\nUP/DN FIELD\n* EDIT/CYCLE\n# DIGITS *=- #=SPC\nMENU SEND\n3 SAVE FAV+MSG\nPWR BENCH=MIN\n  DEFAULT\n\n"

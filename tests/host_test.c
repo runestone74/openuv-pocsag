@@ -120,16 +120,26 @@ static int test_tx_rx_loopback(void)
 		pocsag_encode_batch(tx_batch, 1234566u, 0u, POCSAG_TYPE_NUM, "007-42");
 		pocsag_pack_tx_words(fifo, tx_batch, pol);
 
-		/* Verify preamble + sync inside packed FIFO */
-		uint16_t inv = pol ? 0xFFFFu : 0x0000u;
-		CHECK(fifo[0] == (uint16_t)(0xAAAAu ^ inv));
-		CHECK(fifo[POCSAG_TX_PRE_WORDS - 1u] == (uint16_t)(0xAAAAu ^ inv));
-		CHECK(fifo[POCSAG_TX_PRE_WORDS]     == (uint16_t)(0xD27Cu ^ inv)); /* lo-byte first of 0x7CD2 */
-		CHECK(fifo[POCSAG_TX_PRE_WORDS + 1u] == (uint16_t)(0xD815u ^ inv)); /* lo-byte first of 0x15D8 */
+		/* Verify preamble + sync inside packed TX FIFO (BK4819 TX is inverted vs POCSAG NORM) */
+		uint16_t tx_inv = (pol == POCSAG_POL_NORM) ? 0xFFFFu : 0x0000u;
+		CHECK(fifo[0] == (uint16_t)(0xAAAAu ^ tx_inv));
+		CHECK(fifo[POCSAG_TX_PRE_WORDS - 1u] == (uint16_t)(0xAAAAu ^ tx_inv));
+		CHECK(fifo[POCSAG_TX_PRE_WORDS]     == (uint16_t)(0xD27Cu ^ tx_inv)); /* lo-byte first of 0x7CD2 */
+		CHECK(fifo[POCSAG_TX_PRE_WORDS + 1u] == (uint16_t)(0xD815u ^ tx_inv)); /* lo-byte first of 0x15D8 */
 
-		/* Extract the 32 batch FIFO words after preamble+sync */
+		/* Simulate RF channel (BK4819 TX -> air -> BK4819 RX flips bit polarity once) */
 		uint16_t raw_rx[POCSAG_BATCH_WORDS * 2u];
-		memcpy(raw_rx, &fifo[POCSAG_TX_PRE_WORDS + 2u], sizeof raw_rx);
+		for (unsigned k = 0; k < POCSAG_BATCH_WORDS * 2u; k++)
+			raw_rx[k] = (uint16_t)(fifo[POCSAG_TX_PRE_WORDS + 2u + k] ^ 0xFFFFu);
+
+		/* Verify inter-batch sync matcher on exact, 1-bit, 2-bit error, and reject 3-bit error */
+		uint16_t s0 = (uint16_t)(fifo[POCSAG_TX_PRE_WORDS]     ^ 0xFFFFu);
+		uint16_t s1 = (uint16_t)(fifo[POCSAG_TX_PRE_WORDS + 1u] ^ 0xFFFFu);
+		CHECK(pocsag_sync_match(s0, s1, pol));
+		CHECK(pocsag_sync_match((uint16_t)(s0 ^ 0x0004u), s1, pol));
+		CHECK(pocsag_sync_match((uint16_t)(s0 ^ 0x0004u), (uint16_t)(s1 ^ 0x0800u), pol));
+		CHECK(!pocsag_sync_match((uint16_t)(s0 ^ 0x0007u), s1, pol));
+		CHECK(!pocsag_sync_match(0x0000u, 0x0000u, pol));
 
 		pocsag_unpack_rx_words(rx_batch, raw_rx, pol);
 		/* Inject 1-bit error in address word (slot 14) and 2-bit error in msg word (slot 15) */
@@ -306,33 +316,42 @@ static int test_log_group(void)
 {
 	PocsagMsg_t log[4], m;
 	uint8_t n = 0;
+	bool dup = false;
 
 	memset(log, 0, sizeof log);
 	memset(&m, 0, sizeof m);
 	m.ric = 100u; m.n_words = 1; m.msg_cw[0] = 1u;
-	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	CHECK(pocsag_log_put(log, &n, 4, &m, 1000u, &dup) == -1 && !dup);
 	m.ric = 200u;
-	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	CHECK(pocsag_log_put(log, &n, 4, &m, 2000u, &dup) == -1 && !dup);
 	m.ric = 300u;
-	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	CHECK(pocsag_log_put(log, &n, 4, &m, 3000u, &dup) == -1 && !dup);
 	CHECK(n == 3 && log[0].ric == 300u && log[2].ric == 100u);
-	/* repeat for RIC 100: same row, count 2, latest payload, moved to top */
-	m.ric = 100u; m.msg_cw[0] = 2u;
-	CHECK(pocsag_log_put(log, &n, 4, &m) == 2);
+
+	/* Identical repeat for RIC 100 within 15 s: deduped (count stays 1, rx_ms updated, moved to top) */
+	m.ric = 100u; m.msg_cw[0] = 1u;
+	CHECK(pocsag_log_put(log, &n, 4, &m, 5000u, &dup) == 2 && dup);
+	CHECK(n == 3 && log[0].ric == 100u && log[0].count == 1u && log[0].rx_ms == 5000u);
+
+	/* Different message for RIC 100 within 15 s: NOT a duplicate, count becomes 2 */
+	m.msg_cw[0] = 2u;
+	CHECK(pocsag_log_put(log, &n, 4, &m, 6000u, &dup) == 0 && !dup);
 	CHECK(n == 3 && log[0].ric == 100u && log[0].count == 2u && log[0].msg_cw[0] == 2u);
 	CHECK(log[1].ric == 300u && log[2].ric == 200u && log[1].count == 1u);
-	m.msg_cw[0] = 3u;
-	CHECK(pocsag_log_put(log, &n, 4, &m) == 0);
-	CHECK(n == 3 && log[0].count == 3u && log[0].msg_cw[0] == 3u);
+
+	/* Identical message for RIC 100 after > 15 s: NOT a duplicate, count becomes 3 */
+	CHECK(pocsag_log_put(log, &n, 4, &m, 6000u + POCSAG_DEDUP_MS + 1u, &dup) == 0 && !dup);
+	CHECK(n == 3 && log[0].count == 3u && log[0].msg_cw[0] == 2u);
+
 	/* no duplicate rows */
 	for (int i = 0; i < n; i++)
 		for (int j = i + 1; j < n; j++)
 			CHECK(log[i].ric != log[j].ric);
 	/* full: new RICs evict the oldest */
 	m.ric = 400u;
-	pocsag_log_put(log, &n, 4, &m);
+	pocsag_log_put(log, &n, 4, &m, 30000u, &dup);
 	m.ric = 500u;
-	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	CHECK(pocsag_log_put(log, &n, 4, &m, 31000u, &dup) == -1 && !dup);
 	CHECK(n == 4 && log[0].ric == 500u && log[3].ric == 300u && log[2].ric == 100u && log[2].count == 3u);
 	return 0;
 }
