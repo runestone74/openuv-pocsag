@@ -86,6 +86,12 @@ void     pocsag_unpack_rx_words(uint32_t batch[POCSAG_BATCH_WORDS],
 void     pocsag_decode_num(const uint32_t *msg_cw, uint8_t n_words, char *out, uint8_t max_len);
 void     pocsag_decode_alpha(const uint32_t *msg_cw, uint8_t n_words, char *out, uint8_t max_len);
 
+/* Exact clone: a batch with the captured raw address + message codewords at frame slot (ric & 7). */
+uint8_t  pocsag_raw_batch(uint32_t batch[POCSAG_BATCH_WORDS], uint32_t ric, uint32_t addr_cw,
+                          const uint32_t *msg_cw, uint8_t n);
+/* True when re-encoding text with m's RIC/func/type gives the same address + message codewords bit for bit. */
+bool     pocsag_clone_matches(const PocsagMsg_t *m, const char *text);
+
 /* Stateful RX batch processor: emits completed messages via callback. */
 void     pocsag_rx_init(PocsagRx_t *rx);
 void     pocsag_rx_flush(PocsagRx_t *rx, void (*emit)(const PocsagMsg_t *msg, void *ctx), void *ctx);

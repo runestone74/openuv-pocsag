@@ -245,6 +245,63 @@ static int test_store_and_filter(void)
 	return 0;
 }
 
+static int test_clone(void)
+{
+	static const struct { const char *txt; uint8_t type; uint8_t func; uint32_t ric; } cs[] = {
+		{ "007-42", POCSAG_TYPE_NUM, 0u, 1234566u },
+		{ "555-1234", POCSAG_TYPE_NUM, 0u, 1000003u },
+		{ "TEST SA0RUN", POCSAG_TYPE_ALPHA, 3u, 1200000u },
+		{ "HELLO POCSAG 123!", POCSAG_TYPE_ALPHA, 3u, 1000001u },
+	};
+	for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
+		uint32_t b[POCSAG_BATCH_WORDS], raw[POCSAG_BATCH_WORDS];
+		char txt[POCSAG_MAX_TEXT];
+		PocsagRx_t rx;
+		Capture cap = {0};
+
+		pocsag_encode_batch(b, cs[i].ric, cs[i].func, cs[i].type, cs[i].txt);
+		pocsag_rx_init(&rx);
+		pocsag_rx_batch(&rx, b, 43998750u, POCSAG_BAUD_1200, 0, on_msg, &cap);
+		pocsag_rx_flush(&rx, on_msg, &cap);
+		CHECK(cap.count == 1);
+		const PocsagMsg_t *m = &cap.msgs[0];
+		CHECK(m->type == cs[i].type);
+		if (m->type == POCSAG_TYPE_NUM)
+			pocsag_decode_num(m->msg_cw, m->n_words, txt, sizeof txt);
+		else
+			pocsag_decode_alpha(m->msg_cw, m->n_words, txt, sizeof txt);
+		CHECK(strcmp(txt, cs[i].txt) == 0);
+		/* raw clone batch is identical to the transmitted batch */
+		pocsag_raw_batch(raw, m->ric, m->addr_cw, m->msg_cw, m->n_words);
+		CHECK(memcmp(raw, b, sizeof b) == 0);
+		/* re-encoding the decoded text matches bit for bit */
+		CHECK(pocsag_clone_matches(m, txt));
+		/* raw clone round-trips through RX again */
+		Capture c2 = {0};
+		pocsag_rx_init(&rx);
+		pocsag_rx_batch(&rx, raw, 43998750u, POCSAG_BAUD_1200, 0, on_msg, &c2);
+		pocsag_rx_flush(&rx, on_msg, &c2);
+		CHECK(c2.count == 1 && c2.msgs[0].ric == m->ric && c2.msgs[0].addr_cw == m->addr_cw);
+		/* an edited message no longer matches; re-encoded edit decodes to the new text */
+		CHECK(!pocsag_clone_matches(m, m->type == POCSAG_TYPE_NUM ? "999" : "EDITED"));
+		PocsagMsg_t ed = *m;
+		ed.func = (uint8_t)((ed.func + 1u) & 3u);
+		CHECK(!pocsag_clone_matches(&ed, txt));
+		pocsag_encode_batch(b, m->ric, m->func, m->type, m->type == POCSAG_TYPE_NUM ? "999" : "EDITED");
+		Capture c3 = {0};
+		pocsag_rx_init(&rx);
+		pocsag_rx_batch(&rx, b, 0, 0, 0, on_msg, &c3);
+		pocsag_rx_flush(&rx, on_msg, &c3);
+		CHECK(c3.count == 1);
+		if (m->type == POCSAG_TYPE_NUM)
+			pocsag_decode_num(c3.msgs[0].msg_cw, c3.msgs[0].n_words, txt, sizeof txt);
+		else
+			pocsag_decode_alpha(c3.msgs[0].msg_cw, c3.msgs[0].n_words, txt, sizeof txt);
+		CHECK(strcmp(txt, m->type == POCSAG_TYPE_NUM ? "999" : "EDITED") == 0);
+	}
+	return 0;
+}
+
 int main(void)
 {
 	if (test_bch()) return 1;
@@ -252,6 +309,7 @@ int main(void)
 	if (test_numeric_and_alpha()) return 1;
 	if (test_tx_rx_loopback()) return 1;
 	if (test_store_and_filter()) return 1;
+	if (test_clone()) return 1;
 	printf("ALL POCSAG HOST TESTS PASSED (%d assertions)\n", g_pass);
 	return 0;
 }

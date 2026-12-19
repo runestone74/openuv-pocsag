@@ -394,3 +394,30 @@ void pocsag_rx_batch(PocsagRx_t *rx, const uint32_t batch[POCSAG_BATCH_WORDS],
 		}
 	}
 }
+
+uint8_t pocsag_raw_batch(uint32_t batch[POCSAG_BATCH_WORDS], uint32_t ric, uint32_t addr_cw,
+                         const uint32_t *msg_cw, uint8_t n)
+{
+	uint8_t slot = (uint8_t)((ric & 7u) * 2u);
+
+	for (uint8_t i = 0; i < POCSAG_BATCH_WORDS; i++)
+		batch[i] = POCSAG_IDLE;
+	batch[slot++] = addr_cw;
+	for (uint8_t i = 0; i < n && slot < POCSAG_BATCH_WORDS; i++)
+		batch[slot++] = msg_cw[i];
+	return slot;
+}
+
+bool pocsag_clone_matches(const PocsagMsg_t *m, const char *text)
+{
+	uint32_t enc[POCSAG_BATCH_WORDS], raw[POCSAG_BATCH_WORDS];
+	uint8_t ne = pocsag_encode_batch(enc, m->ric, m->func, m->type, text);
+	uint8_t nr = pocsag_raw_batch(raw, m->ric, m->addr_cw, m->msg_cw, m->n_words);
+
+	if (ne != nr)
+		return false;
+	for (uint8_t i = 0; i < POCSAG_BATCH_WORDS; i++)
+		if (enc[i] != raw[i])
+			return false;
+	return true;
+}

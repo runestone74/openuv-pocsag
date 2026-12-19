@@ -18,7 +18,7 @@
 #include "store.h"
 
 #define APP_MODE    1
-#define APP_VERSION "1.0"
+#define APP_VERSION "1.1"
 #define APP_SYSTEM  "1.0.22"
 #define APP_NEEDS   "gAppMode"
 #define APP_WARN    "POCSAG RX/TX pager tool. Use BENCH/LOW power and amateur bands (439.9875 MHz) for TX."
@@ -81,14 +81,18 @@ typedef struct {
 	uint8_t       det_mode;     /* 0 = NUM, 1 = ALPHA */
 	uint8_t       fav_sel;
 	uint8_t       tx_fld;
-	char          tx_custom[18];
+	char          tx_custom[40];
+	/* Exact clone of a received message (raw codewords) */
+	PocsagMsg_t   clone;
+	bool          cl_valid;   /* a received message was loaded */
+	bool          cl_raw;     /* CLONE: send the raw codewords; else RE-ENCODE */
 	bool          tx_use_custom;
 	char          tx_status[22];
 
 	/* Keypad input view state */
 	uint8_t       in_kind;
 	uint8_t       in_ret_view;
-	char          in_buf[18];
+	char          in_buf[40];
 	uint8_t       in_len;
 	uint8_t       in_max;
 
@@ -154,9 +158,9 @@ static const char *tx_payload_str(const Work *w)
 {
 	if (w->st.tx_type == POCSAG_TYPE_TONE)
 		return "(TONE ONLY)";
+	if (w->tx_use_custom && w->tx_custom[0])
+		return w->tx_custom;
 	if (w->st.tx_type == POCSAG_TYPE_NUM) {
-		if (w->tx_use_custom && w->tx_custom[0])
-			return w->tx_custom;
 		return NUM_PRESETS[w->st.tx_msg_idx % NUM_PRESET_CNT];
 	}
 	return ALPHA_PRESETS[w->st.tx_msg_idx % ALPHA_PRESET_CNT];
@@ -375,7 +379,10 @@ static void do_tx(Work *w)
 	const char *why;
 	bool ok;
 
-	pocsag_encode_batch(batch, w->st.tx_ric, w->st.tx_func, w->st.tx_type, tx_payload_str(w));
+	if (w->cl_valid && w->cl_raw)
+		pocsag_raw_batch(batch, w->clone.ric, w->clone.addr_cw, w->clone.msg_cw, w->clone.n_words);
+	else
+		pocsag_encode_batch(batch, w->st.tx_ric, w->st.tx_func, w->st.tx_type, tx_payload_str(w));
 	pocsag_pack_tx_words(fifo, batch, w->st.pol);
 
 	modem_off();
@@ -660,7 +667,7 @@ static void draw_tx(const Work *w)
 	uint32_t batch[POCSAG_BATCH_WORDS];
 	uint8_t slot = (uint8_t)((w->st.tx_ric & 7u) * 2u);
 
-	Clear("POCSAG TX", pocsag_pwr_name(w->st.tx_power));
+	Clear(w->cl_valid ? (w->cl_raw ? "TX CLONE" : "TX RE-ENC") : "POCSAG TX", pocsag_pwr_name(w->st.tx_power));
 
 	o = Put(line, "FRQ:");
 	o = put_freq_short(o, gVfo.freq);
@@ -712,7 +719,10 @@ static void draw_tx(const Work *w)
 	Print(5, line, w->tx_fld == TX_FLD_MSG ? COLOR_ACCENT : COLOR_TEXT);
 
 	/* Live codeword preview for troubleshooting */
-	pocsag_encode_batch(batch, w->st.tx_ric, w->st.tx_func, w->st.tx_type, ps);
+	if (w->cl_valid && w->cl_raw)
+		pocsag_raw_batch(batch, w->clone.ric, w->clone.addr_cw, w->clone.msg_cw, w->clone.n_words);
+	else
+		pocsag_encode_batch(batch, w->st.tx_ric, w->st.tx_func, w->st.tx_type, ps);
 	o = Put(line, "ADR:");
 	o = put_hex8(o, batch[slot]);
 	o = Put(o, " F");
@@ -726,8 +736,18 @@ static void draw_tx(const Work *w)
 		Put(o, "IDLE");
 	Print(7, line, COLOR_DIM);
 
-	Print(8, w->tx_status[0] ? w->tx_status : "READY (OK=SEND)", COLOR_TX);
-	Print(9, "OK:TX *:EDT 1:FQ #:NO", COLOR_DIM);
+	if (w->tx_status[0]) {
+		Print(8, w->tx_status, COLOR_TX);
+	} else if (w->cl_valid) {
+		/* MATCH: our encoder rebuilds the received codewords bit for bit; DIFF: it does not */
+		bool same = pocsag_clone_matches(&w->clone, ps);
+		o = Put(line, w->cl_raw ? "RAW " : "ENC ");
+		Put(o, same ? "EXACT MATCH" : "DIFF FROM RX");
+		Print(8, line, same ? COLOR_RX : COLOR_WARN);
+	} else {
+		Print(8, "READY (OK=SEND)", COLOR_TX);
+	}
+	Print(9, "OK:TX *:ED 0:CLN #:NUM", COLOR_DIM);
 }
 
 static void draw_input(const Work *w)
@@ -806,6 +826,8 @@ static AppsResult_t key_input(Work *w, KEY_Code_t k)
 		}
 	}
 	if (k == KEY_ACT_MENU) {
+		if (w->in_kind != INPUT_FAV_RIC)
+			w->cl_valid = false;
 		if (w->in_kind == INPUT_TX_RIC && w->in_len > 0u) {
 			w->st.tx_ric = parse_u32(w->in_buf);
 			store_save(w);
@@ -861,9 +883,11 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 			return APPS_STAY;
 		}
 		case TX_FLD_FUNC:
+			w->cl_valid = false;
 			w->st.tx_func = (uint8_t)((w->st.tx_func + 1u) & 3u);
 			break;
 		case TX_FLD_TYPE:
+			w->cl_valid = false;
 			w->st.tx_type = (uint8_t)((w->st.tx_type + 1u) % 3u);
 			break;
 		case TX_FLD_BAUD:
@@ -878,6 +902,7 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 			w->st.tx_power = (uint8_t)((w->st.tx_power + 1u) % POCSAG_PWR_COUNT);
 			break;
 		case TX_FLD_MSG:
+			w->cl_valid = false;
 			w->tx_use_custom = false;
 			w->st.tx_msg_idx++;
 			break;
@@ -885,6 +910,12 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 			break;
 		}
 		store_save(w);
+		w->redraw = true;
+		return APPS_STAY;
+	}
+	if (k == KEY_0 && w->cl_valid) {
+		w->cl_raw = !w->cl_raw;
+		w->tx_status[0] = 0;
 		w->redraw = true;
 		return APPS_STAY;
 	}
@@ -937,6 +968,8 @@ static AppsResult_t key_favs(Work *w, KEY_Code_t k)
 		w->st.tx_type = f->type;
 		w->st.baud    = f->baud;
 		w->st.pol     = f->pol;
+		w->cl_valid = false;
+		w->tx_use_custom = false;
 		w->tx_status[0] = 0;
 		rx_arm(w);
 		store_save(w);
@@ -985,6 +1018,22 @@ static AppsResult_t key_detail(Work *w, KEY_Code_t k)
 		w->st.baud    = m->baud;
 		w->st.pol     = m->pol;
 		w->tx_status[0] = 0;
+		/* decoded payload into the editable MSG, raw codewords kept for an exact clone */
+		w->tx_custom[0] = 0;
+		if (m->type == POCSAG_TYPE_NUM)
+			pocsag_decode_num(m->msg_cw, m->n_words, w->tx_custom, sizeof w->tx_custom);
+		else if (m->type == POCSAG_TYPE_ALPHA)
+			pocsag_decode_alpha(m->msg_cw, m->n_words, w->tx_custom, sizeof w->tx_custom);
+		w->tx_use_custom = w->tx_custom[0] != 0;
+		memcpy(&w->clone, m, sizeof w->clone);
+		w->cl_valid = true;
+		w->cl_raw = true;
+		if (m->freq && m->freq != gVfo.freq) {
+			w->st.preset = POCSAG_PRESET_VFO;
+			APP_HoldSaves(true);
+			APP_TuneFreq(m->freq);
+			RADIO_Apply();
+		}
 		rx_arm(w);
 		store_save(w);
 		w->view = VIEW_TX;
