@@ -1,0 +1,17 @@
+{
+  "name": "POCSAG",
+  "title": "POCSAG RX/TX Pager Monitor",
+  "version": "1.0",
+  "category": "Digital",
+  "description": "POCSAG 512/1200/2400 bps RX/TX pager monitor and tester with Swedish presets, full codeword inspection, Favorites, multi-ID filter, background listening, and selectable TX power.",
+  "system": "1.0.22",
+  "sources": [
+    "pocsag_app.c",
+    "pocsag.c",
+    "store.c",
+    "pocsag.h",
+    "store.h"
+  ],
+  "needs": "gAppMode",
+  "warning": "POCSAG RX/TX pager tool. Use BENCH/LOW power and amateur bands (439.9875 MHz) for TX."
+}

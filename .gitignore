@@ -1,0 +1,3 @@
+tests/host_test
+*.o
+__pycache__/

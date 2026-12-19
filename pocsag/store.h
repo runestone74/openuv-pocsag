@@ -1,0 +1,76 @@
+/* OpenUV POCSAG: Favorites, Multi-ID Filter, and 256-byte flash persistence. */
+#ifndef POCSAG_STORE_H
+#define POCSAG_STORE_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define POCSAG_MAX_FAVS    12u
+#define POCSAG_STORE_MAGIC 0x504F4331u /* "POC1" */
+#define POCSAG_STORE_KEY   0x504F4353u /* "POCS" */
+#define POCSAG_STORE_BYTES 224u        /* <= APPDATA_MAX (256) */
+
+enum {
+	POCSAG_PRESET_VFO = 0,
+	POCSAG_PRESET_SE1 = 1, /* 169.8000 MHz Minicall SE 1 */
+	POCSAG_PRESET_SE2 = 2, /* 161.4375 MHz Minicall SE 2 */
+	POCSAG_PRESET_DAP = 3, /* 439.9875 MHz DAPNET EU/SE */
+	POCSAG_PRESET_COUNT = 4,
+};
+
+enum {
+	POCSAG_PWR_BENCH = 0, /* Ultra-low bench test power (default) */
+	POCSAG_PWR_LOW   = 1, /* Calibrated POWER_LOW */
+	POCSAG_PWR_HIGH  = 2, /* Calibrated POWER_HIGH */
+	POCSAG_PWR_COUNT = 3,
+};
+
+typedef struct {
+	uint32_t ric;
+	uint32_t freq;      /* 10 Hz units */
+	uint8_t  func;      /* 0..3 */
+	uint8_t  baud;      /* POCSAG_BAUD_* */
+	uint8_t  pol;       /* POCSAG_POL_* */
+	uint8_t  type;      /* POCSAG_TYPE_* */
+	uint8_t  filter_on; /* 1 = active in FILTER mode */
+	uint8_t  used;      /* 1 = valid entry */
+	uint8_t  pad[2];
+} PocsagFav_t;
+
+typedef struct {
+	uint32_t magic;
+	uint32_t tx_ric;
+	uint8_t  preset;
+	uint8_t  baud;
+	uint8_t  pol;
+	uint8_t  filter_mode; /* 0 = ALL, 1 = FILTER */
+	uint8_t  beep_on;     /* 1 = alert beep on RX */
+	uint8_t  tx_power;    /* POCSAG_PWR_* (default BENCH) */
+	uint8_t  tx_func;     /* 0..3 */
+	uint8_t  tx_type;     /* POCSAG_TYPE_* */
+	uint8_t  tx_msg_idx;
+	uint8_t  bg_listen;   /* 1 = stay listening in background on EXIT */
+	uint8_t  pad[14];
+	PocsagFav_t favs[POCSAG_MAX_FAVS];
+} PocsagStore_t;
+
+void    pocsag_store_defaults(PocsagStore_t *st);
+bool    pocsag_store_serialize(const PocsagStore_t *st, uint8_t out[POCSAG_STORE_BYTES]);
+bool    pocsag_store_deserialize(PocsagStore_t *st, const uint8_t in[POCSAG_STORE_BYTES]);
+
+int     pocsag_fav_find(const PocsagStore_t *st, uint32_t ric);
+int     pocsag_fav_add_or_update(PocsagStore_t *st, uint32_t ric, uint32_t freq,
+                                 uint8_t func, uint8_t baud, uint8_t pol, uint8_t type,
+                                 bool filter_on);
+bool    pocsag_fav_remove(PocsagStore_t *st, uint8_t idx);
+bool    pocsag_fav_toggle_filter(PocsagStore_t *st, uint8_t idx);
+uint8_t pocsag_fav_count(const PocsagStore_t *st);
+uint8_t pocsag_fav_active_filters(const PocsagStore_t *st);
+
+bool    pocsag_filter_match(const PocsagStore_t *st, uint32_t ric);
+
+uint32_t    pocsag_preset_freq(uint8_t preset);
+const char *pocsag_preset_name(uint8_t preset);
+const char *pocsag_pwr_name(uint8_t pwr);
+
+#endif
