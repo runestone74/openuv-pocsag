@@ -45,6 +45,8 @@ typedef struct {
 	uint8_t  pol;        /* POCSAG_POL_* */
 	uint8_t  type;       /* POCSAG_TYPE_* (auto-detected) */
 	uint8_t  bch_fixed;  /* total BCH bits corrected */
+	uint32_t rx_ms;      /* gAppsUptimeMs when the latest message for this RIC arrived */
+	uint8_t  count;      /* messages heard for this RIC (log grouping, max 255) */
 } PocsagMsg_t;
 
 typedef struct {
@@ -91,6 +93,10 @@ uint8_t  pocsag_raw_batch(uint32_t batch[POCSAG_BATCH_WORDS], uint32_t ric, uint
                           const uint32_t *msg_cw, uint8_t n);
 /* True when re-encoding text with m's RIC/func/type gives the same address + message codewords bit for bit. */
 bool     pocsag_clone_matches(const PocsagMsg_t *m, const char *text);
+
+/* Log grouping: a message for a RIC already in log[] replaces that row, its count goes up and it moves to
+ * index 0; a new RIC is inserted at 0 (the oldest dropped when full). Returns the row's old index, or -1. */
+int      pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t *m);
 
 /* Stateful RX batch processor: emits completed messages via callback. */
 void     pocsag_rx_init(PocsagRx_t *rx);

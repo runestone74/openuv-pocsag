@@ -18,7 +18,7 @@
 #include "store.h"
 
 #define APP_MODE    1
-#define APP_VERSION "1.1"
+#define APP_VERSION "1.2"
 #define APP_SYSTEM  "1.0.22"
 #define APP_NEEDS   "gAppMode"
 #define APP_WARN    "POCSAG RX/TX pager tool. Use BENCH/LOW power and amateur bands (439.9875 MHz) for TX."
@@ -40,6 +40,7 @@ enum {
 	VIEW_FAVS,
 	VIEW_TX,
 	VIEW_INPUT,
+	VIEW_HELP,
 };
 
 enum {
@@ -59,15 +60,6 @@ enum {
 	TX_FLD_COUNT,
 };
 
-static const char *const NUM_PRESETS[] = {
-	"12345", "007-42", "9999", "112-00", "555-1234"
-};
-#define NUM_PRESET_CNT 5u
-
-static const char *const ALPHA_PRESETS[] = {
-	"TEST SA0RUN", "HELLO POCSAG", "PING 123", "CHECK 1 2 3"
-};
-#define ALPHA_PRESET_CNT 4u
 
 typedef struct {
 	PocsagStore_t st;
@@ -81,6 +73,10 @@ typedef struct {
 	uint8_t       det_mode;     /* 0 = NUM, 1 = ALPHA */
 	uint8_t       fav_sel;
 	uint8_t       tx_fld;
+	uint8_t       help_pg;
+	bool          dirty;      /* settings changed, not yet saved */
+	uint32_t      save_at;
+	uint8_t       help_ret;
 	char          tx_custom[40];
 	/* Exact clone of a received message (raw codewords) */
 	PocsagMsg_t   clone;
@@ -154,16 +150,41 @@ static char *put_freq_short(char *o, uint32_t f)
 	return o;
 }
 
+/* HH:MM (secs false) or HH:MM:SS from milliseconds */
+static char *put_clock(char *o, uint32_t ms, bool secs)
+{
+	uint32_t s = ms / 1000u;
+
+	o = put_u32_pad(o, (s / 3600u) % 100u, 2);
+	*o++ = ':';
+	o = put_u32_pad(o, s / 60u % 60u, 2);
+	if (secs) {
+		*o++ = ':';
+		o = put_u32_pad(o, s % 60u, 2);
+	}
+	*o = 0;
+	return o;
+}
+
+/* a message's text as NUM or ALPHA, upper case ("TONE" for a tone page) */
+static void msg_text(const PocsagMsg_t *m, char *out, uint8_t len, bool alpha)
+{
+	if (m->type == POCSAG_TYPE_TONE)
+		Put(out, "TONE");
+	else if (alpha)
+		pocsag_decode_alpha(m->msg_cw, m->n_words, out, len);
+	else
+		pocsag_decode_num(m->msg_cw, m->n_words, out, len);
+	to_upper(out);
+}
+
 static const char *tx_payload_str(const Work *w)
 {
 	if (w->st.tx_type == POCSAG_TYPE_TONE)
 		return "(TONE ONLY)";
 	if (w->tx_use_custom && w->tx_custom[0])
 		return w->tx_custom;
-	if (w->st.tx_type == POCSAG_TYPE_NUM) {
-		return NUM_PRESETS[w->st.tx_msg_idx % NUM_PRESET_CNT];
-	}
-	return ALPHA_PRESETS[w->st.tx_msg_idx % ALPHA_PRESET_CNT];
+	return w->st.tx_type == POCSAG_TYPE_NUM ? "12345" : "TEST SA0RUN";
 }
 
 /* ---- persistent flash storage (SYS_FEATURE_STORE) ---- */
@@ -185,13 +206,19 @@ static void store_load(Work *w)
 		pocsag_store_deserialize(&w->st, buf);
 }
 
-static void store_save(const Work *w)
+/* OpenUV takes one save per app every 5 s: mark dirty here, write from tick() and leave() */
+static void store_save(Work *w)
+{
+	w->dirty = true;
+}
+
+static void store_flush(Work *w)
 {
 	const StorageFeature_t *s = get_store();
 	uint8_t buf[POCSAG_STORE_BYTES];
 
-	if (s && pocsag_store_serialize(&w->st, buf))
-		s->save(POCSAG_STORE_KEY, buf, sizeof buf);
+	if (w->dirty && s && pocsag_store_serialize(&w->st, buf) && s->save(POCSAG_STORE_KEY, buf, sizeof buf))
+		w->dirty = false;
 }
 
 /* ---- BK4819 2-FSK modem control ---- */
@@ -214,18 +241,22 @@ static void rx_restart(Work *w)
 	w->rx_n = 0;
 }
 
+/* direct 2-FSK, no CRC, FIFO almost full at 2 words; sync word and packet length in bytes */
+static void modem_set(uint8_t baud, uint32_t sync, uint8_t len)
+{
+	BK4819_WriteRegister(BK4819_REG_70, 0x00E0u);
+	BK4819_WriteRegister(BK4819_REG_72, pocsag_reg72(baud));
+	BK4819_WriteRegister(BK4819_REG_58, 0x0301u);
+	BK4819_WriteRegister(BK4819_REG_5A, (uint16_t)(sync >> 16));
+	BK4819_WriteRegister(BK4819_REG_5B, (uint16_t)sync);
+	BK4819_WriteRegister(BK4819_REG_5C, 0x5625u);
+	BK4819_WriteRegister(BK4819_REG_5D, (uint16_t)((uint16_t)len << 8));
+	BK4819_WriteRegister(BK4819_REG_5E, (uint16_t)((64u << 3) | 2u));
+}
+
 static void rx_arm(Work *w)
 {
-	uint32_t sync = (w->st.pol == POCSAG_POL_INV) ? POCSAG_SYNC_INV : POCSAG_SYNC;
-
-	BK4819_WriteRegister(BK4819_REG_70, 0x00E0u);
-	BK4819_WriteRegister(BK4819_REG_72, pocsag_reg72(w->st.baud));
-	BK4819_WriteRegister(BK4819_REG_58, 0x0301u); /* direct 2-FSK, max RX gain */
-	BK4819_WriteRegister(BK4819_REG_5A, (uint16_t)(sync >> 16));
-	BK4819_WriteRegister(BK4819_REG_5B, (uint16_t)(sync & 0xFFFFu));
-	BK4819_WriteRegister(BK4819_REG_5C, 0x5625u); /* no CRC */
-	BK4819_WriteRegister(BK4819_REG_5D, (uint16_t)((POCSAG_BATCH_WORDS * 4u) << 8)); /* 64 bytes */
-	BK4819_WriteRegister(BK4819_REG_5E, (uint16_t)((64u << 3) | 2u)); /* almost full = 2 words */
+	modem_set(w->st.baud, w->st.pol ? POCSAG_SYNC_INV : POCSAG_SYNC, (uint8_t)(POCSAG_BATCH_WORDS * 4u));
 	BK4819_WriteRegister(BK4819_REG_3F, (uint16_t)(BK4819_ReadRegister(BK4819_REG_3F) | RX_FLAGS));
 	rx_restart(w);
 }
@@ -260,27 +291,20 @@ static void on_pocsag_msg(const PocsagMsg_t *msg, void *ctx)
 {
 	Work *w = (Work *)ctx;
 
-	w->rx_count++;
 	if (!pocsag_filter_match(&w->st, msg->ric))
 		return;
 
-	/* Insert newest at index 0 (per-element memcpy avoids compiler memmove synthesis) */
-	for (volatile uint8_t i = LOG_MAX - 1u; i > 0u; i--)
-		memcpy(&w->log[i], &w->log[i - 1u], sizeof w->log[0]);
-	w->log[0] = *msg;
-	if (w->log_n < LOG_MAX)
-		w->log_n++;
-	if (w->view == VIEW_DETAIL && w->log_sel + 1u < w->log_n)
+	/* One row per RIC: repeats update the row, count it and move it to the top */
+	int old = pocsag_log_put(w->log, &w->log_n, LOG_MAX, msg);
+	w->log[0].rx_ms = gAppsUptimeMs;
+	if (old == (int)w->log_sel)
+		w->log_sel = 0;
+	else if ((old < 0 || old > (int)w->log_sel) && w->log_sel + 1u < w->log_n)
 		w->log_sel++;
 	w->redraw = true;
 
 	/* Wake screen / LED / envelope */
 	APP_Notify();
-	if (w->in_fg) {
-		const LightFeature_t *lt = (const LightFeature_t *)SYS_Feature(SYS_FEATURE_LIGHT, 1u);
-		if (lt && lt->backlight)
-			lt->backlight(true);
-	}
 
 	/* Main screen bottom banner when running as MODULATION -> POCSAG */
 	if (s_mode) {
@@ -290,18 +314,8 @@ static void on_pocsag_msg(const PocsagMsg_t *msg, void *ctx)
 
 		o = put_u32_pad(o, msg->ric, 7);
 		*o++ = ' ';
-		if (msg->type == POCSAG_TYPE_TONE) {
-			Put(o, "TONE");
-		} else {
-			if (msg->type == POCSAG_TYPE_NUM)
-				pocsag_decode_num(msg->msg_cw, msg->n_words, txt, sizeof txt);
-			else
-				pocsag_decode_alpha(msg->msg_cw, msg->n_words, txt, sizeof txt);
-			to_upper(txt);
-			for (uint8_t k = 0; txt[k] && o < banner + 21; k++)
-				*o++ = txt[k];
-			*o = 0;
-		}
+		msg_text(msg, txt, 14, msg->type == POCSAG_TYPE_ALPHA);
+		Put(o, txt);
 		APP_ModeSay(banner, COLOR_RX);
 	}
 
@@ -420,15 +434,7 @@ static void do_tx(Work *w)
 	BK4819_WriteRegister(REG_40, (uint16_t)((r40 & 0xF000u) | 1300u));
 	BK4819_WriteRegister(REG_2B, 5u);
 
-	uint16_t pre_word = (w->st.pol == POCSAG_POL_INV) ? 0x5555u : 0xAAAAu;
-	BK4819_WriteRegister(BK4819_REG_70, 0x00E0u);
-	BK4819_WriteRegister(BK4819_REG_72, pocsag_reg72(w->st.baud));
-	BK4819_WriteRegister(BK4819_REG_58, 0x0301u);
-	BK4819_WriteRegister(BK4819_REG_5A, pre_word);
-	BK4819_WriteRegister(BK4819_REG_5B, pre_word);
-	BK4819_WriteRegister(BK4819_REG_5C, 0x5625u);
-	BK4819_WriteRegister(BK4819_REG_5D, (uint16_t)((POCSAG_TX_FIFO_WORDS * 2u) << 8)); /* 124 bytes */
-	BK4819_WriteRegister(BK4819_REG_5E, (uint16_t)((64u << 3) | 2u));
+	modem_set(w->st.baud, w->st.pol ? 0x55555555u : 0xAAAAAAAAu, (uint8_t)(POCSAG_TX_FIFO_WORDS * 2u));
 
 	SYSTEM_DelayMs(25);
 	BK4819_WriteRegister(BK4819_REG_59, 0xC0F8u); /* clear TX+RX FIFO, 16 B hw preamble, 32-bit sync */
@@ -456,14 +462,10 @@ static void do_tx(Work *w)
 /* ---- drawing views (21 chars x 10 rows, uppercase ASCII) ---- */
 static void draw_log(const Work *w)
 {
-	char line[24], right[12];
-	char *o = right;
+	char line[24];
+	char *o;
 
-	o = Put(o, w->st.filter_mode ? "FLT " : "ALL ");
-	o = PutInt(o, pocsag_baud_bps(w->st.baud));
-	*o++ = (w->st.pol == POCSAG_POL_INV) ? 'I' : 'N';
-	*o = 0;
-	Clear("POCSAG", right);
+	Clear("POCSAG", w->st.pol ? "INV" : "NORM");
 
 	/* Row 0: Frequency + Preset + Sync count */
 	o = put_freq_short(line, gVfo.freq);
@@ -474,13 +476,8 @@ static void draw_log(const Work *w)
 	Print(0, line, COLOR_ACCENT);
 
 	/* Row 1: Filter count + Beep + BG status */
-	o = line;
-	if (w->st.filter_mode) {
-		o = Put(o, "FLT:");
-		o = PutInt(o, pocsag_fav_active_filters(&w->st));
-	} else {
-		o = Put(o, "RX:ALL");
-	}
+	o = PutInt(line, pocsag_baud_bps(w->st.baud));
+	o = Put(o, w->st.filter_mode ? " FILTER" : " ALL");
 	o = Put(o, w->st.beep_on ? " BP:ON" : " BP:OF");
 	Put(o, w->st.bg_listen ? " BG:ON" : " BG:OF");
 	Print(1, line, COLOR_INFO);
@@ -488,42 +485,31 @@ static void draw_log(const Work *w)
 	/* Rows 2..8: Messages (7 visible rows) */
 	if (w->log_n == 0u) {
 		Print(2, "LISTENING...", COLOR_DIM);
-		Print(3, "1:FREQ  4:BAUD  5:POL", COLOR_DIM);
-		Print(4, "2:TX    3:FAVS  6:FLT", COLOR_DIM);
-		Print(5, "7:BEEP  8:BG    0:CLR", COLOR_DIM);
-		for (int r = 6; r <= 8; r++)
-			Print(r, "", COLOR_TEXT);
 	} else {
 		uint8_t top = w->log_sel >= 7u ? (uint8_t)(w->log_sel - 6u) : 0u;
 		for (uint8_t r = 0; r < 7u; r++) {
 			uint8_t idx = (uint8_t)(top + r);
-			if (idx >= w->log_n) {
-				Print(2 + r, "", COLOR_TEXT);
-				continue;
-			}
+			if (idx >= w->log_n)
+				break;
 			const PocsagMsg_t *m = &w->log[idx];
 			char txt[16];
 			o = line;
 			*o++ = (idx == w->log_sel) ? '>' : ' ';
+			o = put_clock(o, m->rx_ms, false);
+			*o++ = ' ';
 			o = put_u32_pad(o, m->ric, 7);
 			*o++ = ' ';
-			*o++ = 'F';
-			*o++ = (char)('0' + (m->func & 3u));
-			*o++ = ' ';
-			if (m->type == POCSAG_TYPE_TONE) {
-				Put(o, "TONE");
-			} else {
-				if (m->type == POCSAG_TYPE_NUM)
-					pocsag_decode_num(m->msg_cw, m->n_words, txt, 10);
-				else
-					pocsag_decode_alpha(m->msg_cw, m->n_words, txt, 10);
-				to_upper(txt);
-				Put(o, txt);
+			if (m->count > 1u) {
+				*o++ = 'X';
+				o = PutInt(o, m->count);
+				*o++ = ' ';
 			}
+			msg_text(m, txt, (uint8_t)(line + 22 - o), m->type == POCSAG_TYPE_ALPHA);
+			Put(o, txt);
 			Print(2 + r, line, idx == w->log_sel ? COLOR_RX : COLOR_TEXT);
 		}
 	}
-	Print(9, "OK:DET 1:FQ 2:TX 3:FV", COLOR_DIM);
+	Print(9, "A/B: MANUAL  OK:DET", COLOR_DIM);
 }
 
 static void draw_detail(const Work *w)
@@ -554,58 +540,44 @@ static void draw_detail(const Work *w)
 
 	o = Put(line, "FREQ:");
 	o = put_freq_short(o, m->freq);
-	o = Put(o, " FIX:");
-	PutInt(o, m->bch_fixed);
+	o = Put(o, " X");
+	PutInt(o, m->count);
 	Print(2, line, COLOR_INFO);
 
 	/* Decoded message wrapped across rows 3..5 (up to 63 chars) */
-	if (m->type == POCSAG_TYPE_TONE) {
-		Put(txt, "(TONE ONLY PAGE)");
-	} else if (w->det_mode == 0u) {
-		pocsag_decode_num(m->msg_cw, m->n_words, txt, sizeof txt);
-	} else {
-		pocsag_decode_alpha(m->msg_cw, m->n_words, txt, sizeof txt);
-	}
-	to_upper(txt);
-	uint8_t tlen = 0;
-	while (txt[tlen])
-		tlen++;
-	for (uint8_t r = 0; r < 3u; r++) {
-		uint8_t off = (uint8_t)(r * 21u);
-		if (off < tlen) {
+	msg_text(m, txt, sizeof txt, w->det_mode);
+	{
+		const char *p = txt;
+		for (int r = 3; r < 6; r++) {
 			uint8_t k = 0;
-			while (k < 21u && txt[off + k]) {
-				line[k] = txt[off + k];
-				k++;
-			}
+			while (k < 21u && *p)
+				line[k++] = *p++;
 			line[k] = 0;
-			Print(3 + r, line, COLOR_RX);
-		} else {
-			Print(3 + r, "", COLOR_TEXT);
+			Print(r, line, COLOR_RX);
 		}
 	}
 
 	/* Raw hex codewords for troubleshooting */
 	o = Put(line, "ADR:");
-	o = put_hex8(o, m->addr_cw);
-	o = Put(o, " W:");
-	PutInt(o, m->n_words);
+	put_hex8(o, m->addr_cw);
 	Print(6, line, COLOR_DIM);
+	o = Put(line, "M:");
+	o = put_hex8(o, m->n_words ? m->msg_cw[0] : POCSAG_IDLE);
+	*o++ = ' ';
+	put_hex8(o, m->n_words > 1u ? m->msg_cw[1] : POCSAG_IDLE);
+	Print(7, line, COLOR_DIM);
 
-	if (m->n_words > 0u) {
-		o = Put(line, "M0:");
-		o = put_hex8(o, m->msg_cw[0]);
-		if (m->n_words > 1u) {
-			*o++ = ' ';
-			put_hex8(o, m->msg_cw[1]);
-		}
-		Print(7, line, COLOR_DIM);
-	} else {
-		Print(7, "M0: NONE", COLOR_DIM);
+	{
+		uint32_t age = (gAppsUptimeMs - m->rx_ms) / 1000u;
+		o = Put(line, "UP ");
+		o = put_clock(o, m->rx_ms, true);
+		o = Put(o, " AGE ");
+		o = PutInt(o, (int)(age / 60u));
+		*o++ = 'M';
+		o = PutInt(o, (int)(age % 60u));
+		Put(o, "S");
+		Print(8, line, COLOR_INFO);
 	}
-
-	int fi = pocsag_fav_find(&w->st, m->ric);
-	Print(8, fi >= 0 ? "IN FAVORITES" : "NOT IN FAVORITES", fi >= 0 ? COLOR_INFO : COLOR_DIM);
 	Print(9, "1:FAV 2:TX *:NUM/ALP", COLOR_DIM);
 }
 
@@ -615,28 +587,16 @@ static void draw_favs(const Work *w)
 	char *o;
 	uint8_t cnt = pocsag_fav_count(&w->st);
 
-	Clear("FAVS/FILTER", w->st.filter_mode ? "FILTER" : "ALL");
-
-	o = Put(line, "MODE:");
-	o = Put(o, w->st.filter_mode ? "FILTER (" : "ALL (");
-	o = PutInt(o, pocsag_fav_active_filters(&w->st));
-	Put(o, " ON)");
-	Print(0, line, w->st.filter_mode ? COLOR_WARN : COLOR_INFO);
+	Clear("FAVORITES", w->st.filter_mode ? "FILTER" : "ALL");
 
 	if (cnt == 0u) {
-		Print(2, "NO FAVORITES YET", COLOR_DIM);
-		Print(3, "PRESS 1 TO ADD RIC", COLOR_DIM);
-		Print(4, "OR SAVE FROM DETAIL", COLOR_DIM);
-		for (int r = 5; r <= 8; r++)
-			Print(r, "", COLOR_TEXT);
+		Print(2, "NO FAVORITES (1=ADD)", COLOR_DIM);
 	} else {
 		uint8_t top = w->fav_sel >= 7u ? (uint8_t)(w->fav_sel - 6u) : 0u;
 		for (uint8_t r = 0; r < 7u; r++) {
 			uint8_t idx = (uint8_t)(top + r);
-			if (idx >= cnt) {
-				Print(1 + r, "", COLOR_TEXT);
-				continue;
-			}
+			if (idx >= cnt)
+				break;
 			const PocsagFav_t *f = &w->st.favs[idx];
 			o = line;
 			*o++ = (idx == w->fav_sel) ? '>' : ' ';
@@ -651,13 +611,15 @@ static void draw_favs(const Work *w)
 			*o = 0;
 			Print(1 + r, line, idx == w->fav_sel ? COLOR_ACCENT : COLOR_TEXT);
 		}
-		const PocsagFav_t *sf = &w->st.favs[w->fav_sel < cnt ? w->fav_sel : 0u];
-		o = put_freq_short(line, sf->freq ? sf->freq : gVfo.freq);
-		o = Put(o, " ");
-		Put(o, sf->type == POCSAG_TYPE_ALPHA ? "ALPHA" : sf->type == POCSAG_TYPE_TONE ? "TONE" : "NUM");
-		Print(8, line, COLOR_DIM);
 	}
 	Print(9, "OK:FLT 1:ADD 2:TX 0:D", COLOR_DIM);
+}
+
+/* one TX field: '>' on the selected one */
+static char *fld(char *o, const Work *w, uint8_t f, const char *label)
+{
+	*o++ = w->tx_fld == f ? '>' : ' ';
+	return Put(o, label);
 }
 
 static void draw_tx(const Work *w)
@@ -666,88 +628,60 @@ static void draw_tx(const Work *w)
 	char *o;
 	uint32_t batch[POCSAG_BATCH_WORDS];
 	uint8_t slot = (uint8_t)((w->st.tx_ric & 7u) * 2u);
+	const char *ps = tx_payload_str(w);
 
 	Clear(w->cl_valid ? (w->cl_raw ? "TX CLONE" : "TX RE-ENC") : "POCSAG TX", pocsag_pwr_name(w->st.tx_power));
-
-	o = Put(line, "FRQ:");
-	o = put_freq_short(o, gVfo.freq);
+	o = put_freq_short(line, gVfo.freq);
 	*o++ = ' ';
 	Put(o, pocsag_preset_name(w->st.preset));
 	Print(0, line, COLOR_INFO);
 
-	o = line;
-	*o++ = (w->tx_fld == TX_FLD_RIC) ? '>' : ' ';
-	o = Put(o, "RIC : ");
+	o = fld(line, w, TX_FLD_RIC, "RIC ");
 	put_u32_pad(o, w->st.tx_ric, 7);
-	Print(1, line, w->tx_fld == TX_FLD_RIC ? COLOR_ACCENT : COLOR_TEXT);
-
-	o = line;
-	*o++ = (w->tx_fld == TX_FLD_FUNC) ? '>' : ' ';
-	o = Put(o, "FUNC:");
-	o = PutInt(o, w->st.tx_func);
-	*o++ = ' ';
-	*o++ = (w->tx_fld == TX_FLD_TYPE) ? '>' : ' ';
-	o = Put(o, "TYP:");
+	o[7] = 0;
+	Print(1, line, COLOR_TEXT);
+	o = fld(line, w, TX_FLD_FUNC, "FUNC ");
+	*o++ = (char)('0' + w->st.tx_func);
+	o = fld(o, w, TX_FLD_TYPE, "TYPE ");
 	Put(o, w->st.tx_type == POCSAG_TYPE_ALPHA ? "ALP" : w->st.tx_type == POCSAG_TYPE_TONE ? "TON" : "NUM");
-	Print(2, line, (w->tx_fld == TX_FLD_FUNC || w->tx_fld == TX_FLD_TYPE) ? COLOR_ACCENT : COLOR_TEXT);
-
-	o = line;
-	*o++ = (w->tx_fld == TX_FLD_BAUD) ? '>' : ' ';
-	o = Put(o, "BD:");
+	Print(2, line, COLOR_TEXT);
+	o = fld(line, w, TX_FLD_BAUD, "BAUD ");
 	o = PutInt(o, pocsag_baud_bps(w->st.baud));
-	*o++ = ' ';
-	*o++ = (w->tx_fld == TX_FLD_POL) ? '>' : ' ';
-	o = Put(o, "POL:");
-	Put(o, w->st.pol ? "INV" : "NRM");
-	Print(3, line, (w->tx_fld == TX_FLD_BAUD || w->tx_fld == TX_FLD_POL) ? COLOR_ACCENT : COLOR_TEXT);
-
-	o = line;
-	*o++ = (w->tx_fld == TX_FLD_PWR) ? '>' : ' ';
-	o = Put(o, "PWR : ");
-	o = Put(o, pocsag_pwr_name(w->st.tx_power));
-	if (w->st.tx_power == POCSAG_PWR_BENCH)
-		Put(o, " (MIN)");
-	Print(4, line, w->tx_fld == TX_FLD_PWR ? COLOR_WARN : COLOR_TEXT);
-
-	o = line;
-	*o++ = (w->tx_fld == TX_FLD_MSG) ? '>' : ' ';
-	o = Put(o, "MSG:");
-	const char *ps = tx_payload_str(w);
+	o = fld(o, w, TX_FLD_POL, w->st.pol ? "INV" : "NORM");
+	Print(3, line, COLOR_TEXT);
+	o = fld(line, w, TX_FLD_PWR, "PWR ");
+	Put(o, pocsag_pwr_name(w->st.tx_power));
+	Print(4, line, COLOR_WARN);
+	o = fld(line, w, TX_FLD_MSG, "MSG ");
 	for (uint8_t k = 0; ps[k] && o < line + 21; k++)
 		*o++ = ps[k];
 	*o = 0;
-	Print(5, line, w->tx_fld == TX_FLD_MSG ? COLOR_ACCENT : COLOR_TEXT);
+	Print(5, line, COLOR_ACCENT);
 
-	/* Live codeword preview for troubleshooting */
+	/* the codewords that will be sent */
 	if (w->cl_valid && w->cl_raw)
 		pocsag_raw_batch(batch, w->clone.ric, w->clone.addr_cw, w->clone.msg_cw, w->clone.n_words);
 	else
 		pocsag_encode_batch(batch, w->st.tx_ric, w->st.tx_func, w->st.tx_type, ps);
 	o = Put(line, "ADR:");
-	o = put_hex8(o, batch[slot]);
-	o = Put(o, " F");
-	PutInt(o, w->st.tx_ric & 7u);
+	put_hex8(o, batch[slot]);
 	Print(6, line, COLOR_DIM);
-
 	o = Put(line, "CW1:");
-	if (slot + 1u < POCSAG_BATCH_WORDS && batch[slot + 1u] != POCSAG_IDLE)
-		put_hex8(o, batch[slot + 1u]);
-	else
-		Put(o, "IDLE");
+	put_hex8(o, slot + 1u < POCSAG_BATCH_WORDS ? batch[slot + 1u] : POCSAG_IDLE);
 	Print(7, line, COLOR_DIM);
 
 	if (w->tx_status[0]) {
 		Print(8, w->tx_status, COLOR_TX);
 	} else if (w->cl_valid) {
-		/* MATCH: our encoder rebuilds the received codewords bit for bit; DIFF: it does not */
+		/* EXACT MATCH: our encoder rebuilds the received codewords bit for bit */
 		bool same = pocsag_clone_matches(&w->clone, ps);
 		o = Put(line, w->cl_raw ? "RAW " : "ENC ");
 		Put(o, same ? "EXACT MATCH" : "DIFF FROM RX");
 		Print(8, line, same ? COLOR_RX : COLOR_WARN);
 	} else {
-		Print(8, "READY (OK=SEND)", COLOR_TX);
+		Print(8, "MENU = SEND", COLOR_TX);
 	}
-	Print(9, "OK:TX *:ED 0:CLN #:NUM", COLOR_DIM);
+	Print(9, "A/B: MANUAL", COLOR_DIM);
 }
 
 static void draw_input(const Work *w)
@@ -756,13 +690,11 @@ static void draw_input(const Work *w)
 	const char *title = (w->in_kind == INPUT_TX_NUM) ? "EDIT NUM MSG" : "ENTER RIC";
 	Clear(title, "0-9");
 
-	Print(1, w->in_kind == INPUT_TX_NUM ? "DIGITS (*=- #=SPACE):" : "7-DIGIT RIC (0-2097151):", COLOR_INFO);
 	char *o = Put(line, w->in_buf);
 	if (w->in_len < w->in_max)
 		Put(o, "_");
 	PrintBig(50, line, COLOR_ACCENT);
-	Print(8, "MENU:SAVE  DOWN:BKSP", COLOR_DIM);
-	Print(9, "EXIT:CANCEL", COLOR_DIM);
+	Print(9, "MENU OK DN DEL EXIT", COLOR_DIM);
 }
 
 static void start_input(Work *w, uint8_t kind, uint8_t ret_view, uint8_t max_len, const char *init)
@@ -790,6 +722,40 @@ static uint32_t parse_u32(const char *s)
 	return v & 0x1FFFFFu;
 }
 
+/* ---- A/B manual: one packed string, 9 lines a page ---- */
+static const char HELP[] =
+	"RX LOG\nTIME RIC XN MSG\nMENU DETAIL\n1 VFO/SE1/SE2/DAP\n2 TX  3 FAVORITES\n4 BAUD 5 POLARITY\n6 ALL/FILTER\n7 BEEP  8 BG\n0 CLEAR\n"
+	"DETAIL\nUPTIME, AGE, HEX\n* NUM/ALPHA\n1 SAVE FAV+MSG\n2 CLONE TO TX\nTX 0: RAW/RE-ENC\nEXACT MATCH = 1:1\n\n\n"
+	"FAVORITES (8)\nMENU FILTER ID\n1 ADD RIC\n2 TX WITH SAVED MSG\n  (LAST 2 MSGS)\n6 ALL/FILTER\n0 DELETE\n\n\n"
+	"TX\nUP/DN FIELD\n* EDIT/CYCLE\n# DIGITS *=- #=SPC\nMENU SEND\n3 SAVE FAV+MSG\nPWR BENCH=MIN\n  DEFAULT\n\n"
+	"BACKGROUND\nMODULATION->POCSAG\n  OR BG:ON + EXIT\nNEW MSG: SCREEN,\n  LED, BANNER, BEEP\nTX ONLY WHERE\n  LICENSED\n\n\n";
+#define HELP_PAGES 5u
+
+static void draw_help(const Work *w)
+{
+	const char *p = HELP;
+	char line[22], right[6];
+	uint8_t n = 0, r = 0, k;
+
+	while (n < w->help_pg * 9u && *p)
+		if (*p++ == '\n')
+			n++;
+	right[0] = (char)('1' + w->help_pg);
+	right[1] = '/';
+	right[2] = (char)('0' + HELP_PAGES);
+	right[3] = 0;
+	Clear("MANUAL", right);
+	for (; r < 9u; r++) {
+		for (k = 0; *p && *p != '\n' && k < 21u; k++)
+			line[k] = *p++;
+		line[k] = 0;
+		if (*p == '\n')
+			p++;
+		Print(r, line, r ? COLOR_TEXT : COLOR_ACCENT);
+	}
+	Print(9, "UP/DN PAGE A/B EXIT", COLOR_DIM);
+}
+
 /* ---- key handling ---- */
 static AppsResult_t key_input(Work *w, KEY_Code_t k)
 {
@@ -797,31 +763,19 @@ static AppsResult_t key_input(Work *w, KEY_Code_t k)
 
 	if (k == KEY_ACT_EXIT) {
 		w->view = w->in_ret_view;
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_DOWN && w->in_len > 0u) {
 		w->in_buf[--w->in_len] = 0;
-		w->redraw = true;
 		return APPS_STAY;
 	}
-	if (d >= 0 && w->in_len < w->in_max) {
-		w->in_buf[w->in_len++] = (char)('0' + d);
-		w->in_buf[w->in_len] = 0;
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (w->in_kind == INPUT_TX_NUM && w->in_len < w->in_max) {
-		if (k == KEY_STAR) {
-			w->in_buf[w->in_len++] = '-';
-			w->in_buf[w->in_len] = 0;
-			w->redraw = true;
-			return APPS_STAY;
-		}
-		if (k == KEY_HASH) {
-			w->in_buf[w->in_len++] = ' ';
-			w->in_buf[w->in_len] = 0;
-			w->redraw = true;
+	{
+		char ch = d >= 0 ? (char)('0' + d) : w->in_kind != INPUT_TX_NUM ? 0 : k == KEY_STAR ? '-' : k == KEY_HASH ? ' ' : 0;
+		if (ch) {
+			if (w->in_len < w->in_max) {
+				w->in_buf[w->in_len++] = ch;
+				w->in_buf[w->in_len] = 0;
+			}
 			return APPS_STAY;
 		}
 	}
@@ -840,33 +794,63 @@ static AppsResult_t key_input(Work *w, KEY_Code_t k)
 			w->tx_use_custom = w->in_len > 0u;
 		}
 		w->view = w->in_ret_view;
-		w->redraw = true;
 	}
 	return APPS_STAY;
+}
+
+/* A message into TX: all fields, its text into MSG and its raw codewords for an exact clone */
+static void load_tx(Work *w, const PocsagMsg_t *m)
+{
+	w->st.tx_ric  = m->ric;
+	w->st.tx_func = m->func;
+	w->st.tx_type = m->type;
+	w->st.baud    = m->baud;
+	w->st.pol     = m->pol;
+	w->tx_status[0] = 0;
+	msg_text(m, w->tx_custom, sizeof w->tx_custom, m->type == POCSAG_TYPE_ALPHA);
+	w->tx_use_custom = m->type != POCSAG_TYPE_TONE && w->tx_custom[0];
+	memcpy(&w->clone, m, sizeof w->clone);
+	w->cl_valid = m->addr_cw != 0;
+	w->cl_raw = true;
+	if (m->freq && m->freq != gVfo.freq) {
+		w->st.preset = POCSAG_PRESET_VFO;
+		APP_HoldSaves(true);
+		APP_TuneFreq(m->freq);
+		RADIO_Apply();
+	}
+	rx_arm(w);
+	store_save(w);
+	w->view = VIEW_TX;
+}
+
+/* RIC + settings into Favorites and the codewords into a saved message (flash) */
+static void save_fav(Work *w, uint32_t ric, uint32_t freq, uint8_t func, uint8_t type,
+                     uint32_t addr_cw, const uint32_t *cw, uint8_t n)
+{
+	pocsag_fav_add_or_update(&w->st, ric, freq, func, w->st.baud, w->st.pol, type, true);
+	pocsag_saved_put(&w->st, ric, addr_cw, cw, n);
+	Put(w->tx_status, "SAVED TO FAVS");
+	store_save(w);
 }
 
 static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 {
 	if (k == KEY_ACT_EXIT) {
 		w->view = VIEW_LOG;
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_UP) {
 		w->tx_fld = (uint8_t)((w->tx_fld + TX_FLD_COUNT - 1u) % TX_FLD_COUNT);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_DOWN) {
 		w->tx_fld = (uint8_t)((w->tx_fld + 1u) % TX_FLD_COUNT);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_1) {
 		w->st.preset = (uint8_t)((w->st.preset + 1u) % POCSAG_PRESET_COUNT);
 		tune_preset(w);
 		store_save(w);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_MENU) {
@@ -904,19 +888,28 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 		case TX_FLD_MSG:
 			w->cl_valid = false;
 			w->tx_use_custom = false;
-			w->st.tx_msg_idx++;
 			break;
 		default:
 			break;
 		}
 		store_save(w);
-		w->redraw = true;
+		return APPS_STAY;
+	}
+	if (k == KEY_3) {
+		uint32_t b[POCSAG_BATCH_WORDS];
+		uint8_t slot = (uint8_t)((w->st.tx_ric & 7u) * 2u), n;
+
+		if (w->cl_valid && w->cl_raw)
+			n = pocsag_raw_batch(b, w->clone.ric, w->clone.addr_cw, w->clone.msg_cw, w->clone.n_words);
+		else
+			n = pocsag_encode_batch(b, w->st.tx_ric, w->st.tx_func, w->st.tx_type, tx_payload_str(w));
+		save_fav(w, w->st.tx_ric, gVfo.freq, w->st.tx_func, w->st.tx_type, b[slot], &b[slot + 1u],
+		         (uint8_t)(n - slot - 1u));
 		return APPS_STAY;
 	}
 	if (k == KEY_0 && w->cl_valid) {
 		w->cl_raw = !w->cl_raw;
 		w->tx_status[0] = 0;
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_HASH && w->st.tx_type == POCSAG_TYPE_NUM) {
@@ -932,29 +925,24 @@ static AppsResult_t key_favs(Work *w, KEY_Code_t k)
 
 	if (k == KEY_ACT_EXIT) {
 		w->view = VIEW_LOG;
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_UP && cnt > 0u) {
 		w->fav_sel = (uint8_t)((w->fav_sel + cnt - 1u) % cnt);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_DOWN && cnt > 0u) {
 		w->fav_sel = (uint8_t)((w->fav_sel + 1u) % cnt);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_ACT_MENU && cnt > 0u) {
 		pocsag_fav_toggle_filter(&w->st, w->fav_sel);
 		store_save(w);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_6 || k == KEY_STAR) {
 		w->st.filter_mode = w->st.filter_mode ? 0u : 1u;
 		store_save(w);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_1) {
@@ -963,18 +951,23 @@ static AppsResult_t key_favs(Work *w, KEY_Code_t k)
 	}
 	if (k == KEY_2 && cnt > 0u) {
 		const PocsagFav_t *f = &w->st.favs[w->fav_sel];
-		w->st.tx_ric  = f->ric;
-		w->st.tx_func = f->func;
-		w->st.tx_type = f->type;
-		w->st.baud    = f->baud;
-		w->st.pol     = f->pol;
-		w->cl_valid = false;
-		w->tx_use_custom = false;
-		w->tx_status[0] = 0;
-		rx_arm(w);
-		store_save(w);
-		w->view = VIEW_TX;
-		w->redraw = true;
+		PocsagMsg_t m;
+		int s = pocsag_saved_find(&w->st, f->ric);
+
+		memset(&m, 0, sizeof m);
+		m.ric = f->ric;
+		m.freq = f->freq;
+		m.func = f->func;
+		m.type = f->type;
+		m.baud = f->baud;
+		m.pol = f->pol;
+		if (s >= 0) {
+			const PocsagSaved_t *sv = &w->st.saved[s];
+			m.addr_cw = sv->addr_cw;
+			m.n_words = sv->cw[0] == POCSAG_IDLE ? 0u : sv->n;
+			memcpy(m.msg_cw, sv->cw, sizeof sv->cw);
+		}
+		load_tx(w, &m);
 		return APPS_STAY;
 	}
 	if (k == KEY_0 && cnt > 0u) {
@@ -983,7 +976,6 @@ static AppsResult_t key_favs(Work *w, KEY_Code_t k)
 		if (w->fav_sel >= cnt && cnt > 0u)
 			w->fav_sel = (uint8_t)(cnt - 1u);
 		store_save(w);
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	return APPS_STAY;
@@ -993,7 +985,6 @@ static AppsResult_t key_detail(Work *w, KEY_Code_t k)
 {
 	if (k == KEY_ACT_EXIT) {
 		w->view = VIEW_LOG;
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (w->log_sel >= w->log_n)
@@ -1002,42 +993,16 @@ static AppsResult_t key_detail(Work *w, KEY_Code_t k)
 	const PocsagMsg_t *m = &w->log[w->log_sel];
 	if (k == KEY_STAR) {
 		w->det_mode = w->det_mode ? 0u : 1u;
-		w->redraw = true;
 		return APPS_STAY;
 	}
 	if (k == KEY_1) {
-		pocsag_fav_add_or_update(&w->st, m->ric, m->freq, m->func, m->baud, m->pol, m->type, true);
-		store_save(w);
-		w->redraw = true;
+		w->st.baud = m->baud;
+		w->st.pol = m->pol;
+		save_fav(w, m->ric, m->freq, m->func, m->type, m->addr_cw, m->msg_cw, m->n_words);
 		return APPS_STAY;
 	}
 	if (k == KEY_2) {
-		w->st.tx_ric  = m->ric;
-		w->st.tx_func = m->func;
-		w->st.tx_type = m->type;
-		w->st.baud    = m->baud;
-		w->st.pol     = m->pol;
-		w->tx_status[0] = 0;
-		/* decoded payload into the editable MSG, raw codewords kept for an exact clone */
-		w->tx_custom[0] = 0;
-		if (m->type == POCSAG_TYPE_NUM)
-			pocsag_decode_num(m->msg_cw, m->n_words, w->tx_custom, sizeof w->tx_custom);
-		else if (m->type == POCSAG_TYPE_ALPHA)
-			pocsag_decode_alpha(m->msg_cw, m->n_words, w->tx_custom, sizeof w->tx_custom);
-		w->tx_use_custom = w->tx_custom[0] != 0;
-		memcpy(&w->clone, m, sizeof w->clone);
-		w->cl_valid = true;
-		w->cl_raw = true;
-		if (m->freq && m->freq != gVfo.freq) {
-			w->st.preset = POCSAG_PRESET_VFO;
-			APP_HoldSaves(true);
-			APP_TuneFreq(m->freq);
-			RADIO_Apply();
-		}
-		rx_arm(w);
-		store_save(w);
-		w->view = VIEW_TX;
-		w->redraw = true;
+		load_tx(w, m);
 		return APPS_STAY;
 	}
 	return APPS_STAY;
@@ -1045,82 +1010,62 @@ static AppsResult_t key_detail(Work *w, KEY_Code_t k)
 
 static AppsResult_t key_log(Work *w, KEY_Code_t k)
 {
-	if (k == KEY_ACT_EXIT)
+	uint8_t n = w->log_n;
+
+	switch (k) {
+	case KEY_ACT_EXIT:
 		return APPS_EXIT;
-	if (k == KEY_ACT_UP && w->log_n > 0u) {
-		w->log_sel = (uint8_t)((w->log_sel + w->log_n - 1u) % w->log_n);
-		w->redraw = true;
+	case KEY_ACT_UP:
+		if (n)
+			w->log_sel = (uint8_t)((w->log_sel + n - 1u) % n);
 		return APPS_STAY;
-	}
-	if (k == KEY_ACT_DOWN && w->log_n > 0u) {
-		w->log_sel = (uint8_t)((w->log_sel + 1u) % w->log_n);
-		w->redraw = true;
+	case KEY_ACT_DOWN:
+		if (n)
+			w->log_sel = (uint8_t)((w->log_sel + 1u) % n);
 		return APPS_STAY;
-	}
-	if (k == KEY_ACT_MENU && w->log_n > 0u) {
-		w->det_mode = (w->log[w->log_sel].type == POCSAG_TYPE_ALPHA) ? 1u : 0u;
-		w->view = VIEW_DETAIL;
-		w->redraw = true;
+	case KEY_ACT_MENU:
+		if (n) {
+			w->det_mode = w->log[w->log_sel].type == POCSAG_TYPE_ALPHA;
+			w->view = VIEW_DETAIL;
+		}
 		return APPS_STAY;
-	}
-	if (k == KEY_1) {
+	case KEY_1:
 		w->st.preset = (uint8_t)((w->st.preset + 1u) % POCSAG_PRESET_COUNT);
 		tune_preset(w);
-		store_save(w);
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (k == KEY_2) {
+		break;
+	case KEY_2:
 		w->tx_status[0] = 0;
 		w->view = VIEW_TX;
-		w->redraw = true;
 		return APPS_STAY;
-	}
-	if (k == KEY_3) {
+	case KEY_3:
 		w->view = VIEW_FAVS;
-		w->redraw = true;
 		return APPS_STAY;
-	}
-	if (k == KEY_4) {
+	case KEY_4:
 		w->st.baud = (uint8_t)((w->st.baud + 1u) % 3u);
 		rx_arm(w);
-		store_save(w);
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (k == KEY_5) {
-		w->st.pol = w->st.pol ? 0u : 1u;
+		break;
+	case KEY_5:
+		w->st.pol ^= 1u;
 		rx_arm(w);
-		store_save(w);
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (k == KEY_6) {
-		w->st.filter_mode = w->st.filter_mode ? 0u : 1u;
-		store_save(w);
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (k == KEY_7) {
-		w->st.beep_on = w->st.beep_on ? 0u : 1u;
-		store_save(w);
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (k == KEY_8) {
-		w->st.bg_listen = w->st.bg_listen ? 0u : 1u;
-		store_save(w);
-		w->redraw = true;
-		return APPS_STAY;
-	}
-	if (k == KEY_0) {
+		break;
+	case KEY_6:
+		w->st.filter_mode ^= 1u;
+		break;
+	case KEY_7:
+		w->st.beep_on ^= 1u;
+		break;
+	case KEY_8:
+		w->st.bg_listen ^= 1u;
+		break;
+	case KEY_0:
 		w->log_n = 0;
 		w->log_sel = 0;
 		w->syncs = 0;
-		w->rx_count = 0;
-		w->redraw = true;
+		return APPS_STAY;
+	default:
 		return APPS_STAY;
 	}
+	store_save(w);
 	return APPS_STAY;
 }
 
@@ -1185,7 +1130,25 @@ static AppsResult_t key(KEY_Code_t k)
 {
 	if (!s_w)
 		return k == KEY_ACT_EXIT ? APPS_EXIT : APPS_STAY;
+	s_w->redraw = true;
 
+	if (s_w->view == VIEW_HELP) {
+		if (k == KEY_AB || k == KEY_ACT_EXIT)
+			s_w->view = s_w->help_ret;
+		else if (k == KEY_ACT_UP)
+			s_w->help_pg = (uint8_t)((s_w->help_pg + HELP_PAGES - 1u) % HELP_PAGES);
+		else if (k == KEY_ACT_DOWN)
+			s_w->help_pg = (uint8_t)((s_w->help_pg + 1u) % HELP_PAGES);
+		s_w->redraw = true;
+		return APPS_STAY;
+	}
+	if (k == KEY_AB && s_w->view != VIEW_INPUT) {
+		s_w->help_ret = s_w->view;
+		s_w->help_pg = s_w->view == VIEW_DETAIL ? 1u : s_w->view == VIEW_FAVS ? 2u : s_w->view == VIEW_TX ? 3u : 0u;
+		s_w->view = VIEW_HELP;
+		s_w->redraw = true;
+		return APPS_STAY;
+	}
 	switch (s_w->view) {
 	case VIEW_DETAIL: return key_detail(s_w, k);
 	case VIEW_FAVS:   return key_favs(s_w, k);
@@ -1205,6 +1168,10 @@ static AppsResult_t tick(bool full)
 		return APPS_STAY;
 	}
 	rx_poll(s_w);
+	if (s_w->dirty && gAppsUptimeMs >= s_w->save_at) {
+		s_w->save_at = gAppsUptimeMs + 6000u;
+		store_flush(s_w);
+	}
 	if (full || s_w->redraw) {
 		s_w->redraw = false;
 		switch (s_w->view) {
@@ -1212,6 +1179,7 @@ static AppsResult_t tick(bool full)
 		case VIEW_FAVS:   draw_favs(s_w);   break;
 		case VIEW_TX:     draw_tx(s_w);     break;
 		case VIEW_INPUT:  draw_input(s_w);  break;
+		case VIEW_HELP:   draw_help(s_w);   break;
 		default:          draw_log(s_w);    break;
 		}
 	}
@@ -1223,10 +1191,11 @@ static void leave(void)
 	if (!s_w)
 		return;
 	s_w->in_fg = false;
+	store_flush(s_w);
 	if ((s_mode || s_w->st.bg_listen) && APP_Background(behind))
 		return;
 	disarm(s_w);
 }
 
 USER_APP_RX("POCSAG", enter, key, tick, leave,
-	"UP/DN SCROLL\nMENU  DETAIL/SEND\n1     FREQ PRESET\n2     TX TESTER\n3     FAVS/FILTER\n4     BAUD 512/12/24\n5     POL NORM/INV\n6     ALL/FILTER\n7     ALERT BEEP\n8     BG LISTEN\n0     CLEAR LOG\nEXIT  LEAVE/BG");
+	"A/B   MANUAL\nUP/DN SCROLL\nMENU  DETAIL/SEND\n1     FREQ PRESET\n2     TX TESTER\n3     FAVS/FILTER\n4     BAUD\n5     POLARITY\n6     ALL/FILTER\n7     ALERT BEEP\n8     BG LISTEN\n0     CLEAR LOG\nEXIT  LEAVE/BG");

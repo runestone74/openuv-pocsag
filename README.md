@@ -21,7 +21,7 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
   - Displays every parameter needed to transmit to a heard pager: **RIC (7-digit capcode)**, **Function (0-3)**, **Baud rate**, **Polarity**, **Frequency**, **BCH corrections**, decoded text (toggleable between Numeric and Alphanumeric), and **raw 32-bit hex codewords** (`ADR` + `M0`/`M1`).
   - One-key **Save to Favorites** (`1`) and one-key **Load into TX Tester** (`2`).
 - **Favorites & Multi-ID Filter (Persisted in Flash):**
-  - Save up to **12 Favorites** (RIC, frequency, function, baud, polarity, type, and individual filter toggle `[*]` / `[ ]`) in OpenUV's 256-byte app flash storage (`SYS_FEATURE_STORE`).
+  - Save up to **8 Favorites** (RIC, frequency, function, baud, polarity, type, and individual filter toggle `[*]` / `[ ]`) in OpenUV's 256-byte app flash storage (`SYS_FEATURE_STORE`).
   - Switch between `ALL` (capture and alert on every page) and `FILTER` (only show/alert on messages matching one or more enabled Favorite IDs).
   - Manually enter any 7-digit RIC via the keypad.
 - **Selectable TX Power (Defaults to Lowest Power):**
@@ -34,11 +34,20 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
   - Leave the app with `BG:ON`, or set `MODULATION -> POCSAG` on the main screen to keep decoding in the background.
   - On a matching message: wakes the screen & backlight, flashes the green LED 3x, shows the top-bar envelope (`APP_Notify`), displays a 21-character bottom banner on the main screen for 8 seconds (`APP_ModeSay`), and plays an optional pager alert beep (`RADIO_Beep`).
 
+## New in v1.2
+
+- **A/B manual:** press `A/B` on the RX log, Detail, Favorites or TX screen for a 5-page manual (opens on the page for the current screen). `UP`/`DOWN` change page, `A/B` or `EXIT` return. Receiving continues meanwhile.
+- **One row per RIC:** repeated pages to the same RIC update that row (latest message), count up (`X3`) and move it to the top. Log row: `HH:MM RIC [Xn] MSG`.
+- **Timestamps:** OpenUV has no real-time clock, so times are uptime since the radio was switched on. The log shows `HH:MM`; Detail shows `UP HH:MM:SS AGE xMyyS`.
+- **Saved messages in flash:** `1` in Detail, or `3` in TX, saves the RIC and settings as a Favorite **and** the message codewords (up to 9) as a saved message. `2` on a Favorite loads it into TX with its saved text and raw codewords (clone), also after a reboot. Edit RIC, Func, Type, Baud, Pol or MSG and press `3` again to save the experiment.
+- **Flash limits:** OpenUV keeps one 256-byte record per app (`appdata.c`), so the record holds settings, **8 Favorites** and the **2 most recent saved messages** (one per RIC). The RX log itself is RAM only (kept while the app runs in the background). Saves are written at most every 6 s and when leaving the app, because OpenUV accepts one save per app every 5 s.
+
 ## Key Controls
 
 ### Monitor / RX Log (Main Screen)
 | Key | Action |
 | --- | --- |
+| `A/B` | Manual (also on Detail, Favorites and TX screens) |
 | `UP` / `DOWN` | Scroll captured messages |
 | `MENU` | Open **Detail / Inspect** view for selected message |
 | `1` | Cycle frequency preset (`VFO` -> `SE1` -> `SE2` -> `DAP`) |
@@ -111,7 +120,7 @@ Only the first batch is cloned (address + up to 15 message codewords, at most 12
 ## Building & Running Host Tests
 
 ```bash
-make test    # Build & run 328 C unit-test assertions (BCH, BCD, ASCII, TX/RX loopback, Filter, Store)
+make test    # Build & run 353 C unit-test assertions (BCH, BCD, ASCII, TX/RX loopback, Filter, Store)
 make syntax  # Compile-check all C files against OpenUV headers with -Wall -Wextra -Werror
 make bundle  # Generate POCSAG.app.txt
 ```

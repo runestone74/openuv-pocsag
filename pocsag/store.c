@@ -1,25 +1,11 @@
 /* OpenUV POCSAG: Favorites, Multi-ID Filter, and 256-byte flash persistence. */
+#include <string.h>
 #include "store.h"
 #include "pocsag.h"
 
-static void put_u32(uint8_t *p, uint32_t v)
-{
-	p[0] = (uint8_t)(v & 0xFFu);
-	p[1] = (uint8_t)((v >> 8) & 0xFFu);
-	p[2] = (uint8_t)((v >> 16) & 0xFFu);
-	p[3] = (uint8_t)((v >> 24) & 0xFFu);
-}
-
-static uint32_t get_u32(const uint8_t *p)
-{
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 void pocsag_store_defaults(PocsagStore_t *st)
 {
-	uint8_t *p = (uint8_t *)st;
-	for (unsigned i = 0; i < sizeof *st; i++)
-		p[i] = 0;
+	memset(st, 0, sizeof *st);
 
 	st->magic       = POCSAG_STORE_MAGIC;
 	st->tx_ric      = 1234567u;
@@ -35,69 +21,46 @@ void pocsag_store_defaults(PocsagStore_t *st)
 	st->bg_listen   = 1u;                 /* Background listening ON */
 }
 
+/* The record is the struct itself (fixed layout, 224 bytes); values are clamped on load. */
+_Static_assert(sizeof(PocsagStore_t) == POCSAG_STORE_BYTES, "store layout");
+
 bool pocsag_store_serialize(const PocsagStore_t *st, uint8_t out[POCSAG_STORE_BYTES])
 {
 	if (!st || !out)
 		return false;
-	for (unsigned i = 0; i < POCSAG_STORE_BYTES; i++)
-		out[i] = 0;
-
-	put_u32(out + 0,  POCSAG_STORE_MAGIC);
-	put_u32(out + 4,  st->tx_ric);
-	out[8]  = st->preset;
-	out[9]  = st->baud;
-	out[10] = st->pol;
-	out[11] = st->filter_mode;
-	out[12] = st->beep_on;
-	out[13] = st->tx_power;
-	out[14] = st->tx_func;
-	out[15] = st->tx_type;
-	out[16] = st->tx_msg_idx;
-	out[17] = st->bg_listen;
-
-	for (uint8_t i = 0; i < POCSAG_MAX_FAVS; i++) {
-		uint8_t *f = out + 32u + (unsigned)i * 16u;
-		put_u32(f + 0, st->favs[i].ric);
-		put_u32(f + 4, st->favs[i].freq);
-		f[8]  = st->favs[i].func;
-		f[9]  = st->favs[i].baud;
-		f[10] = st->favs[i].pol;
-		f[11] = st->favs[i].type;
-		f[12] = st->favs[i].filter_on;
-		f[13] = st->favs[i].used;
-	}
+	memcpy(out, st, POCSAG_STORE_BYTES);
+	((PocsagStore_t *)(void *)out)->magic = POCSAG_STORE_MAGIC;
 	return true;
 }
 
 bool pocsag_store_deserialize(PocsagStore_t *st, const uint8_t in[POCSAG_STORE_BYTES])
 {
-	if (!st || !in || get_u32(in) != POCSAG_STORE_MAGIC)
+	PocsagStore_t t;
+
+	if (!st || !in)
 		return false;
-
-	pocsag_store_defaults(st);
-	st->tx_ric      = get_u32(in + 4) & 0x1FFFFFu;
-	st->preset      = in[8]  < POCSAG_PRESET_COUNT ? in[8]  : POCSAG_PRESET_VFO;
-	st->baud        = in[9]  <= POCSAG_BAUD_2400   ? in[9]  : POCSAG_BAUD_1200;
-	st->pol         = in[10] <= POCSAG_POL_INV     ? in[10] : POCSAG_POL_NORM;
-	st->filter_mode = in[11] ? 1u : 0u;
-	st->beep_on     = in[12] ? 1u : 0u;
-	st->tx_power    = in[13] < POCSAG_PWR_COUNT    ? in[13] : POCSAG_PWR_BENCH;
-	st->tx_func     = in[14] & 3u;
-	st->tx_type     = in[15] <= POCSAG_TYPE_TONE   ? in[15] : POCSAG_TYPE_NUM;
-	st->tx_msg_idx  = in[16];
-	st->bg_listen   = in[17] ? 1u : 0u;
-
-	for (uint8_t i = 0; i < POCSAG_MAX_FAVS; i++) {
-		const uint8_t *f = in + 32u + (unsigned)i * 16u;
-		st->favs[i].ric       = get_u32(f + 0) & 0x1FFFFFu;
-		st->favs[i].freq      = get_u32(f + 4);
-		st->favs[i].func      = f[8] & 3u;
-		st->favs[i].baud      = f[9] <= POCSAG_BAUD_2400 ? f[9] : POCSAG_BAUD_1200;
-		st->favs[i].pol       = f[10] ? 1u : 0u;
-		st->favs[i].type      = f[11] <= POCSAG_TYPE_TONE ? f[11] : POCSAG_TYPE_NUM;
-		st->favs[i].filter_on = f[12] ? 1u : 0u;
-		st->favs[i].used      = f[13] ? 1u : 0u;
+	memcpy(&t, in, sizeof t);
+	if (t.magic != POCSAG_STORE_MAGIC)
+		return false;
+	t.tx_ric &= 0x1FFFFFu;
+	if (t.preset >= POCSAG_PRESET_COUNT) t.preset = POCSAG_PRESET_VFO;
+	if (t.baud > POCSAG_BAUD_2400) t.baud = POCSAG_BAUD_1200;
+	t.pol &= 1u;
+	t.filter_mode &= 1u;
+	if (t.tx_power >= POCSAG_PWR_COUNT) t.tx_power = POCSAG_PWR_BENCH;
+	t.tx_func &= 3u;
+	if (t.tx_type > POCSAG_TYPE_TONE) t.tx_type = POCSAG_TYPE_NUM;
+	for (uint8_t k = 0; k < POCSAG_MAX_FAVS; k++) {
+		t.favs[k].ric &= 0x1FFFFFu;
+		t.favs[k].func &= 3u;
+		t.favs[k].pol &= 1u;
+		if (t.favs[k].baud > POCSAG_BAUD_2400) t.favs[k].baud = POCSAG_BAUD_1200;
+		if (t.favs[k].type > POCSAG_TYPE_TONE) t.favs[k].type = POCSAG_TYPE_NUM;
 	}
+	for (uint8_t k = 0; k < POCSAG_MAX_SAVED; k++)
+		if (t.saved[k].n > POCSAG_SAVED_CW)
+			t.saved[k].n = 0;
+	*st = t;
 	return true;
 }
 
@@ -142,12 +105,8 @@ bool pocsag_fav_remove(PocsagStore_t *st, uint8_t idx)
 {
 	if (idx >= POCSAG_MAX_FAVS || !st->favs[idx].used)
 		return false;
-	for (volatile uint8_t i = idx; i + 1u < POCSAG_MAX_FAVS; i++) {
-		uint8_t *dst = (uint8_t *)&st->favs[i];
-		const uint8_t *src = (const uint8_t *)&st->favs[i + 1u];
-		for (unsigned b = 0; b < sizeof(PocsagFav_t); b++)
-			dst[b] = src[b];
-	}
+	for (uint8_t i = idx; i + 1u < POCSAG_MAX_FAVS; i++)
+		memcpy(&st->favs[i], &st->favs[i + 1u], sizeof st->favs[0]);
 	st->favs[POCSAG_MAX_FAVS - 1u].used = 0u;
 	return true;
 }
@@ -218,4 +177,33 @@ const char *pocsag_pwr_name(uint8_t pwr)
 	case POCSAG_PWR_HIGH: return "HIGH";
 	default:              return "BENCH";
 	}
+}
+
+int pocsag_saved_find(const PocsagStore_t *st, uint32_t ric)
+{
+	for (uint8_t i = 0; i < POCSAG_MAX_SAVED; i++)
+		if (st->saved[i].n && st->saved[i].ric == ric)
+			return (int)i;
+	return -1;
+}
+
+void pocsag_saved_put(PocsagStore_t *st, uint32_t ric, uint32_t addr_cw, const uint32_t *cw, uint8_t n)
+{
+	int i = pocsag_saved_find(st, ric);
+	PocsagSaved_t *s;
+
+	if (i < 0) {
+		/* newest last: the oldest (slot 0) goes */
+		memcpy(&st->saved[0], &st->saved[1], sizeof st->saved[0] * (POCSAG_MAX_SAVED - 1u));
+		i = POCSAG_MAX_SAVED - 1u;
+	}
+	s = &st->saved[i];
+	if (n > POCSAG_SAVED_CW)
+		n = POCSAG_SAVED_CW;
+	s->ric = ric;
+	s->addr_cw = addr_cw;
+	memcpy(s->cw, cw, n * 4u);
+	s->n = (uint8_t)(n ? n : 1u);   /* a tone page keeps n 1 with an idle word */
+	if (!n)
+		s->cw[0] = POCSAG_IDLE;
 }

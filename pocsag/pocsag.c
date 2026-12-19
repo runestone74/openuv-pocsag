@@ -1,4 +1,5 @@
 /* OpenUV POCSAG: ITU-R M.584-2 POCSAG protocol engine (RX & TX). */
+#include <string.h>
 #include "pocsag.h"
 
 #define BCH_POLY 0x769u /* x^10 + x^9 + x^8 + x^6 + x^5 + x^3 + 1 */
@@ -420,4 +421,30 @@ bool pocsag_clone_matches(const PocsagMsg_t *m, const char *text)
 		if (enc[i] != raw[i])
 			return false;
 	return true;
+}
+
+int pocsag_log_put(PocsagMsg_t *log, uint8_t *n, uint8_t max, const PocsagMsg_t *m)
+{
+	int old = -1;
+	uint8_t i, cnt = 1, from;
+
+	for (i = 0; i < *n; i++)
+		if (log[i].ric == m->ric) {
+			old = (int)i;
+			cnt = (uint8_t)(log[i].count < 255u ? log[i].count + 1u : 255u);
+			break;
+		}
+	if (old < 0) {
+		if (*n < max)
+			(*n)++;
+		from = (uint8_t)(*n - 1u);
+	} else {
+		from = (uint8_t)old;
+	}
+	for (i = from; i > 0u; i--) {
+		memcpy(&log[i], &log[i - 1u], sizeof *log);
+	}
+	log[0] = *m;
+	log[0].count = cnt;
+	return old;
 }

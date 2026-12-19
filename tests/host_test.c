@@ -302,6 +302,77 @@ static int test_clone(void)
 	return 0;
 }
 
+static int test_log_group(void)
+{
+	PocsagMsg_t log[4], m;
+	uint8_t n = 0;
+
+	memset(log, 0, sizeof log);
+	memset(&m, 0, sizeof m);
+	m.ric = 100u; m.n_words = 1; m.msg_cw[0] = 1u;
+	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	m.ric = 200u;
+	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	m.ric = 300u;
+	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	CHECK(n == 3 && log[0].ric == 300u && log[2].ric == 100u);
+	/* repeat for RIC 100: same row, count 2, latest payload, moved to top */
+	m.ric = 100u; m.msg_cw[0] = 2u;
+	CHECK(pocsag_log_put(log, &n, 4, &m) == 2);
+	CHECK(n == 3 && log[0].ric == 100u && log[0].count == 2u && log[0].msg_cw[0] == 2u);
+	CHECK(log[1].ric == 300u && log[2].ric == 200u && log[1].count == 1u);
+	m.msg_cw[0] = 3u;
+	CHECK(pocsag_log_put(log, &n, 4, &m) == 0);
+	CHECK(n == 3 && log[0].count == 3u && log[0].msg_cw[0] == 3u);
+	/* no duplicate rows */
+	for (int i = 0; i < n; i++)
+		for (int j = i + 1; j < n; j++)
+			CHECK(log[i].ric != log[j].ric);
+	/* full: new RICs evict the oldest */
+	m.ric = 400u;
+	pocsag_log_put(log, &n, 4, &m);
+	m.ric = 500u;
+	CHECK(pocsag_log_put(log, &n, 4, &m) == -1);
+	CHECK(n == 4 && log[0].ric == 500u && log[3].ric == 300u && log[2].ric == 100u && log[2].count == 3u);
+	return 0;
+}
+
+static int test_saved(void)
+{
+	PocsagStore_t st;
+	uint32_t b[POCSAG_BATCH_WORDS];
+	uint8_t blob[POCSAG_STORE_BYTES];
+	char txt[POCSAG_MAX_TEXT];
+
+	pocsag_store_defaults(&st);
+	CHECK(pocsag_saved_find(&st, 1000000u) == -1);
+	uint8_t n = pocsag_encode_batch(b, 1000000u, 0u, POCSAG_TYPE_NUM, "007-42");
+	pocsag_saved_put(&st, 1000000u, b[0], &b[1], (uint8_t)(n - 1u));
+	n = pocsag_encode_batch(b, 1000008u, 3u, POCSAG_TYPE_ALPHA, "TEST SA0RUN");
+	pocsag_saved_put(&st, 1000008u, b[0], &b[1], (uint8_t)(n - 1u));
+	CHECK(pocsag_saved_find(&st, 1000000u) == 0 && pocsag_saved_find(&st, 1000008u) == 1);
+	/* survives the flash record */
+	CHECK(pocsag_store_serialize(&st, blob));
+	PocsagStore_t st2;
+	CHECK(pocsag_store_deserialize(&st2, blob));
+	int i = pocsag_saved_find(&st2, 1000008u);
+	CHECK(i == 1);
+	pocsag_decode_alpha(st2.saved[i].cw, st2.saved[i].n, txt, sizeof txt);
+	CHECK(strcmp(txt, "TEST SA0RUN") == 0);
+	CHECK(st2.saved[i].addr_cw == pocsag_encode_addr(1000008u, 3u));
+	/* update same RIC in place (edited experiment) */
+	n = pocsag_encode_batch(b, 1000000u, 0u, POCSAG_TYPE_NUM, "999");
+	pocsag_saved_put(&st2, 1000000u, b[0], &b[1], (uint8_t)(n - 1u));
+	CHECK(pocsag_saved_find(&st2, 1000000u) == 0);
+	pocsag_decode_num(st2.saved[0].cw, st2.saved[0].n, txt, sizeof txt);
+	CHECK(strcmp(txt, "999") == 0);
+	/* a third RIC drops the oldest slot */
+	pocsag_saved_put(&st2, 1000016u, b[0], &b[1], 1u);
+	CHECK(pocsag_saved_find(&st2, 1000000u) == -1 && pocsag_saved_find(&st2, 1000008u) == 0);
+	CHECK(pocsag_saved_find(&st2, 1000016u) == 1);
+	return 0;
+}
+
 int main(void)
 {
 	if (test_bch()) return 1;
@@ -310,6 +381,8 @@ int main(void)
 	if (test_tx_rx_loopback()) return 1;
 	if (test_store_and_filter()) return 1;
 	if (test_clone()) return 1;
+	if (test_log_group()) return 1;
+	if (test_saved()) return 1;
 	printf("ALL POCSAG HOST TESTS PASSED (%d assertions)\n", g_pass);
 	return 0;
 }
