@@ -20,7 +20,7 @@ void  free(void *p);
 #include "store.h"
 
 #define APP_MODE    1
-#define APP_VERSION "1.4"
+#define APP_VERSION "1.5"
 #define APP_SYSTEM  "1.0.22"
 #define APP_NEEDS   "gAppMode"
 #define APP_WARN    "POCSAG RX/TX pager tool. Use BENCH/LOW power and amateur bands (439.9875 MHz) for TX."
@@ -774,7 +774,7 @@ static const char HELP[] =
 	"RX LOG\nRIC [XN] MESSAGE\nMENU DETAIL\n1 VFO/SE1/SE2/DAP\n2 TX  3 FAVORITES\n4 BAUD 5 POLARITY\n6 ALL/FILTER\n7 BEEP  8 BG\n0 CLEAR\n"
 	"DETAIL\nUPTIME, AGE, HEX\n* NUM/ALPHA\n1 SAVE FAV+MSG\n2 CLONE TO TX\nTX 0: RAW/RE-ENC\nEXACT MATCH = 1:1\n\n\n"
 	"FAVORITES (8)\nMENU FILTER ID\n1 ADD RIC\n2 TX WITH SAVED MSG\n  (LAST 2 MSGS)\n6 ALL/FILTER\n0 DELETE\n\n\n"
-	"TX\nUP/DN FIELD\n* EDIT/CYCLE\n# DIGITS *=- #=SPC\nMENU SEND\n3 SAVE FAV+MSG\nPWR BENCH=MIN\n  DEFAULT\n\n"
+	"TX\nUP/DN FIELD\n* EDIT/CYCLE\n* ON MSG/#: EDIT NUM\nMENU SEND\n3 SAVE FAV+MSG\nPWR BENCH=MIN\n  DEFAULT\n\n"
 	"BACKGROUND\nMODULATION->POCSAG\n  OR BG:ON + EXIT\nNEW MSG: SCREEN,\n  LED, BANNER, BEEP\nTX ONLY WHERE\n  LICENSED\n\n\n";
 #define HELP_PAGES 5u
 
@@ -933,6 +933,10 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 			w->st.tx_power = (uint8_t)((w->st.tx_power + 1u) % POCSAG_PWR_COUNT);
 			break;
 		case TX_FLD_MSG:
+			if (w->st.tx_type == POCSAG_TYPE_NUM) {
+				start_input(w, INPUT_TX_NUM, VIEW_TX, 16, w->tx_use_custom ? w->tx_custom : "");
+				return APPS_STAY;
+			}
 			w->cl_valid = false;
 			w->tx_use_custom = false;
 			break;

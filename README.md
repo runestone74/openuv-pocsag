@@ -25,7 +25,7 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
   - Switch between `ALL` (capture and alert on every page) and `FILTER` (only show/alert on messages matching one or more enabled Favorite IDs).
   - Manually enter any 7-digit RIC via the keypad.
 - **Selectable TX Power (Defaults to Lowest Power):**
-  - `BENCH` *(default)* - Ultra-low bench-test power (scales calibrated `POWER_LOW` PA bias down to 1/4 with minimal gain `0x50`) for desk testing next to a pager without interfering with anyone nearby.
+  - `BENCH` *(default)* - Ultra-low bench-test power (calibrated `POWER_LOW` PA bias, PA enabled, minimum PA gain `0xC0`) for desk testing next to a pager without interfering with anyone nearby.
   - `LOW` - Radio's calibrated `POWER_LOW`.
   - `HIGH` - Radio's calibrated `POWER_HIGH`.
   - Always enforces OpenUV's `RADIO_TxRefusal()` / TX lock checks and restores your original `gVfo.power` and VFO settings cleanly.
@@ -33,6 +33,15 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
   - Supports OpenUV's native background mode (`#define APP_MODE 1` + `APP_Background`).
   - Leave the app with `BG:ON`, or set `MODULATION -> POCSAG` on the main screen to keep decoding in the background.
   - On a matching message: wakes the screen & backlight, flashes the green LED 3x, shows the top-bar envelope (`APP_Notify`), displays a 21-character bottom banner on the main screen for 8 seconds (`APP_ModeSay`), and plays an optional pager alert beep (`RADIO_Beep`).
+
+## New in v1.5
+
+- `*` on the `MSG` field (TX, `TYPE:NUM`) opens the numeric message editor directly; `#` still works from any field.
+
+## New in v1.4
+
+- TX polarity fixed (BK4819 FSK TX is inverted vs POCSAG NORM), `REG_5D` length fixed, BENCH power now transmits.
+- Multi-batch RX, 15 s duplicate filter, compact log rows `RIC [Xn] MSG`.
 
 ## New in v1.3
 
@@ -89,8 +98,8 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
 | Key | Action |
 | --- | --- |
 | `UP` / `DOWN` | Select field (`RIC`, `FUNC`, `TYPE`, `BAUD`, `POL`, `PWR`, `MSG`) |
-| `*` | Edit or cycle selected field |
-| `#` | Enter custom numeric message digits (`0-9`, `*`=`-`, `#`=space) when `TYPE:NUM` |
+| `*` | Edit or cycle selected field; on `MSG` with `TYPE:NUM` it opens the numeric message editor |
+| `#` | Shortcut from any field: edit the numeric message (`0-9`, `*`=`-`, `#`=space) when `TYPE:NUM` |
 | `1` | Cycle frequency preset |
 | `MENU` | Transmit POCSAG batch (respects TX lock & selected TX power) |
 | `EXIT` | Return to RX log |
@@ -125,7 +134,7 @@ Only the first batch is cloned (address + up to 15 message codewords, at most 12
 ## Building & Running Host Tests
 
 ```bash
-make test    # Build & run 353 C unit-test assertions (BCH, BCD, ASCII, TX/RX loopback, Filter, Store)
+make test    # Build & run 365 C unit-test assertions (BCH, BCD, ASCII, TX/RX loopback, Filter, Store)
 make syntax  # Compile-check all C files against OpenUV headers with -Wall -Wextra -Werror
 make bundle  # Generate POCSAG.app.txt
 ```
