@@ -12,13 +12,14 @@
  */
 #include "app/userapp.h"
 #include "driver/bk4819.h"
-#include "bt/bt.h"
+void *malloc(size_t n);
+void  free(void *p);
 #include "store/calib.h"
 #include "pocsag.h"
 #include "store.h"
 
 #define APP_MODE    1
-#define APP_VERSION "1.2"
+#define APP_VERSION "1.3"
 #define APP_SYSTEM  "1.0.22"
 #define APP_NEEDS   "gAppMode"
 #define APP_WARN    "POCSAG RX/TX pager tool. Use BENCH/LOW power and amateur bands (439.9875 MHz) for TX."
@@ -246,7 +247,7 @@ static void modem_set(uint8_t baud, uint32_t sync, uint8_t len)
 {
 	BK4819_WriteRegister(BK4819_REG_70, 0x00E0u);
 	BK4819_WriteRegister(BK4819_REG_72, pocsag_reg72(baud));
-	BK4819_WriteRegister(BK4819_REG_58, 0x0301u);
+	BK4819_WriteRegister(BK4819_REG_58, baud == POCSAG_BAUD_2400 ? 0x0309u : 0x0301u);
 	BK4819_WriteRegister(BK4819_REG_5A, (uint16_t)(sync >> 16));
 	BK4819_WriteRegister(BK4819_REG_5B, (uint16_t)sync);
 	BK4819_WriteRegister(BK4819_REG_5C, 0x5625u);
@@ -264,7 +265,7 @@ static void rx_arm(Work *w)
 static bool rx_armed(void)
 {
 	return (BK4819_ReadRegister(BK4819_REG_3F) & RX_FLAGS) == RX_FLAGS &&
-	       BK4819_ReadRegister(BK4819_REG_58) == 0x0301u;
+	       (BK4819_ReadRegister(BK4819_REG_58) & 1u) != 0u;
 }
 
 static void tune_preset(Work *w)

@@ -34,6 +34,11 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
   - Leave the app with `BG:ON`, or set `MODULATION -> POCSAG` on the main screen to keep decoding in the background.
   - On a matching message: wakes the screen & backlight, flashes the green LED 3x, shows the top-bar envelope (`APP_Notify`), displays a 21-character bottom banner on the main screen for 8 seconds (`APP_ModeSay`), and plays an optional pager alert beep (`RADIO_Beep`).
 
+## New in v1.3
+
+- Fixed bare-metal OpenUV web-builder compilation (removed `<string.h>` and `manifest.json` from `POCSAG.app.txt`, matching OpenUV's `-ffreestanding` toolchain and `appfiles.js`).
+- Enabled wider BK4819 2-FSK RX filter (`REG_58 = 0x0309`) at 2400 bps.
+
 ## New in v1.2
 
 - **A/B manual:** press `A/B` on the RX log, Detail, Favorites or TX screen for a 5-page manual (opens on the page for the current screen). `UP`/`DOWN` change page, `A/B` or `EXIT` return. Receiving continues meanwhile.

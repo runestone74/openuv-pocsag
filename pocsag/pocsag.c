@@ -1,5 +1,7 @@
 /* OpenUV POCSAG: ITU-R M.584-2 POCSAG protocol engine (RX & TX). */
-#include <string.h>
+#include <stddef.h>
+void *memcpy(void *to, const void *from, size_t n);
+void *memset(void *to, int v, size_t n);
 #include "pocsag.h"
 
 #define BCH_POLY 0x769u /* x^10 + x^9 + x^8 + x^6 + x^5 + x^3 + 1 */

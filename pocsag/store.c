@@ -1,5 +1,7 @@
 /* OpenUV POCSAG: Favorites, Multi-ID Filter, and 256-byte flash persistence. */
-#include <string.h>
+#include <stddef.h>
+void *memcpy(void *to, const void *from, size_t n);
+void *memset(void *to, int v, size_t n);
 #include "store.h"
 #include "pocsag.h"
 

@@ -15,7 +15,7 @@ def read(n):
 
 def bundle():
     m = json.loads(read('manifest.json'))
-    return '\n'.join('//@file ' + n + '\n' + read(n) for n in m['sources'] + ['manifest.json']) + '\n'
+    return '\n'.join('//@file ' + n + '\n' + read(n) for n in m['sources']) + '\n'
 
 
 if __name__ == '__main__':
