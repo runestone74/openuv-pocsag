@@ -96,7 +96,7 @@ static int test_numeric_and_alpha(void)
 
 	/* Alphanumeric 7-bit ASCII across multiple 20-bit codeword boundaries */
 	static const char *alpha_cases[] = {
-		"A", "TEST SA0RUN", "HELLO POCSAG 123!", "0123456789ABCDEFGHIJKLMN"
+		"A", "TEST N0CALL", "HELLO POCSAG 123!", "0123456789ABCDEFGHIJKLMN"
 	};
 	for (unsigned i = 0; i < sizeof alpha_cases / sizeof alpha_cases[0]; i++) {
 		uint32_t ric = 200000u; /* frame 0 -> 15 message codewords available */
@@ -260,7 +260,7 @@ static int test_clone(void)
 	static const struct { const char *txt; uint8_t type; uint8_t func; uint32_t ric; } cs[] = {
 		{ "007-42", POCSAG_TYPE_NUM, 0u, 1234566u },
 		{ "555-1234", POCSAG_TYPE_NUM, 0u, 1000003u },
-		{ "TEST SA0RUN", POCSAG_TYPE_ALPHA, 3u, 1200000u },
+		{ "TEST N0CALL", POCSAG_TYPE_ALPHA, 3u, 1200000u },
 		{ "HELLO POCSAG 123!", POCSAG_TYPE_ALPHA, 3u, 1000001u },
 	};
 	for (unsigned i = 0; i < sizeof cs / sizeof cs[0]; i++) {
@@ -367,7 +367,7 @@ static int test_saved(void)
 	CHECK(pocsag_saved_find(&st, 1000000u) == -1);
 	uint8_t n = pocsag_encode_batch(b, 1000000u, 0u, POCSAG_TYPE_NUM, "007-42");
 	pocsag_saved_put(&st, 1000000u, b[0], &b[1], (uint8_t)(n - 1u));
-	n = pocsag_encode_batch(b, 1000008u, 3u, POCSAG_TYPE_ALPHA, "TEST SA0RUN");
+	n = pocsag_encode_batch(b, 1000008u, 3u, POCSAG_TYPE_ALPHA, "TEST N0CALL");
 	pocsag_saved_put(&st, 1000008u, b[0], &b[1], (uint8_t)(n - 1u));
 	CHECK(pocsag_saved_find(&st, 1000000u) == 0 && pocsag_saved_find(&st, 1000008u) == 1);
 	/* survives the flash record */
@@ -377,7 +377,7 @@ static int test_saved(void)
 	int i = pocsag_saved_find(&st2, 1000008u);
 	CHECK(i == 1);
 	pocsag_decode_alpha(st2.saved[i].cw, st2.saved[i].n, txt, sizeof txt);
-	CHECK(strcmp(txt, "TEST SA0RUN") == 0);
+	CHECK(strcmp(txt, "TEST N0CALL") == 0);
 	CHECK(st2.saved[i].addr_cw == pocsag_encode_addr(1000008u, 3u));
 	/* update same RIC in place (edited experiment) */
 	n = pocsag_encode_batch(b, 1000000u, 0u, POCSAG_TYPE_NUM, "999");
@@ -392,8 +392,35 @@ static int test_saved(void)
 	return 0;
 }
 
+/* v1.6: the TX message survives the flash record (power cycle); old records get the default */
+static int test_tx_msg_persist(void)
+{
+	PocsagStore_t st, st2;
+	uint8_t blob[POCSAG_STORE_BYTES];
+
+	pocsag_store_defaults(&st);
+	CHECK(st.tx_ric == 1234567u && st.tx_use_msg == 0u && st.tx_msg[0] == 0);
+	pocsag_store_set_msg(&st, "123456");
+	CHECK(st.tx_use_msg == 1u);
+	CHECK(pocsag_store_serialize(&st, blob));
+	CHECK(pocsag_store_deserialize(&st2, blob));
+	CHECK(st2.tx_use_msg == 1u && strcmp(st2.tx_msg, "123456") == 0);
+	pocsag_store_set_msg(&st, "1234567890123456");    /* clipped to POCSAG_TX_MSG_MAX */
+	CHECK(strlen(st.tx_msg) == POCSAG_TX_MSG_MAX && strcmp(st.tx_msg, "123456789012") == 0);
+	pocsag_store_set_msg(&st, "");
+	CHECK(st.tx_use_msg == 0u && st.tx_msg[0] == 0);
+	/* a v1.5 record (zero padding) loads with the build's default message */
+	memset(st.tx_msg, 0, sizeof st.tx_msg);
+	st.tx_use_msg = 1u;
+	CHECK(pocsag_store_serialize(&st, blob));
+	CHECK(pocsag_store_deserialize(&st2, blob));
+	CHECK(st2.tx_use_msg == 0u && st2.tx_msg[0] == 0);
+	return 0;
+}
+
 int main(void)
 {
+	if (test_tx_msg_persist()) return 1;
 	if (test_bch()) return 1;
 	if (test_address()) return 1;
 	if (test_numeric_and_alpha()) return 1;

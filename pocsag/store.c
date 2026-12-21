@@ -10,7 +10,7 @@ void pocsag_store_defaults(PocsagStore_t *st)
 	memset(st, 0, sizeof *st);
 
 	st->magic       = POCSAG_STORE_MAGIC;
-	st->tx_ric      = 1234567u;
+	st->tx_ric      = (uint32_t)(POCSAG_DEFAULT_RIC) & 0x1FFFFFu;
 	st->preset      = POCSAG_PRESET_SE1;  /* 169.8000 MHz Swedish Minicall default */
 	st->baud        = POCSAG_BAUD_1200;
 	st->pol         = POCSAG_POL_NORM;
@@ -21,6 +21,19 @@ void pocsag_store_defaults(PocsagStore_t *st)
 	st->tx_type     = POCSAG_TYPE_NUM;
 	st->tx_msg_idx  = 0u;
 	st->bg_listen   = 1u;                 /* Background listening ON */
+	pocsag_store_set_msg(st, POCSAG_DEFAULT_MSG);
+}
+
+void pocsag_store_set_msg(PocsagStore_t *st, const char *msg)
+{
+	uint8_t i = 0;
+
+	if (msg)
+		for (; msg[i] && i < POCSAG_TX_MSG_MAX; i++)
+			st->tx_msg[i] = msg[i];
+	for (uint8_t k = i; k <= POCSAG_TX_MSG_MAX; k++)
+		st->tx_msg[k] = 0;
+	st->tx_use_msg = i ? 1u : 0u;
 }
 
 /* The record is the struct itself (fixed layout, 224 bytes); values are clamped on load. */
@@ -62,6 +75,16 @@ bool pocsag_store_deserialize(PocsagStore_t *st, const uint8_t in[POCSAG_STORE_B
 	for (uint8_t k = 0; k < POCSAG_MAX_SAVED; k++)
 		if (t.saved[k].n > POCSAG_SAVED_CW)
 			t.saved[k].n = 0;
+	t.tx_msg[POCSAG_TX_MSG_MAX] = 0;
+	if (!t.tx_msg[0]) {
+		/* a record from v1.5 or older kept no message: start from the build's default */
+		PocsagStore_t d;
+		pocsag_store_defaults(&d);
+		for (uint8_t k = 0; k <= POCSAG_TX_MSG_MAX; k++)
+			t.tx_msg[k] = d.tx_msg[k];
+		t.tx_use_msg = d.tx_use_msg;
+	}
+	t.tx_use_msg = t.tx_use_msg && t.tx_msg[0] ? 1u : 0u;
 	*st = t;
 	return true;
 }

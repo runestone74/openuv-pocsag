@@ -11,6 +11,16 @@
 #define POCSAG_STORE_MAGIC 0x504F4331u /* "POC1" */
 #define POCSAG_STORE_KEY   0x504F4353u /* "POCS" */
 #define POCSAG_STORE_BYTES 256u        /* = APPDATA_MAX: OpenUV keeps one record per app */
+#define POCSAG_TX_MSG_MAX  12u         /* TX message chars kept in flash (plus NUL) */
+
+/* Build-time defaults for a fresh record. A personal build can override them, e.g.
+ * python3 tools/make_bundle.py -D POCSAG_DEFAULT_RIC=1234567 -D POCSAG_DEFAULT_MSG='"123456"' OUT.app.txt */
+#ifndef POCSAG_DEFAULT_RIC
+#define POCSAG_DEFAULT_RIC 1234567u    /* placeholder RIC */
+#endif
+#ifndef POCSAG_DEFAULT_MSG
+#define POCSAG_DEFAULT_MSG ""          /* "" = built-in test text */
+#endif
 
 enum {
 	POCSAG_PRESET_VFO = 0,
@@ -61,12 +71,14 @@ typedef struct {
 	uint8_t  tx_type;     /* POCSAG_TYPE_* */
 	uint8_t  tx_msg_idx;
 	uint8_t  bg_listen;   /* 1 = stay listening in background on EXIT */
-	uint8_t  pad[14];
+	uint8_t  tx_use_msg;  /* 1 = send tx_msg instead of the built-in test text */
+	char     tx_msg[POCSAG_TX_MSG_MAX + 1u]; /* the TX tester's own message (v1.6) */
 	PocsagFav_t   favs[POCSAG_MAX_FAVS];
 	PocsagSaved_t saved[POCSAG_MAX_SAVED];
 } PocsagStore_t;
 
 void    pocsag_store_defaults(PocsagStore_t *st);
+void    pocsag_store_set_msg(PocsagStore_t *st, const char *msg); /* "" or 0 = built-in text */
 bool    pocsag_store_serialize(const PocsagStore_t *st, uint8_t out[POCSAG_STORE_BYTES]);
 bool    pocsag_store_deserialize(PocsagStore_t *st, const uint8_t in[POCSAG_STORE_BYTES]);
 

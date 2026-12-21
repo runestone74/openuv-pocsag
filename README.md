@@ -34,6 +34,13 @@ Built as a standard OpenUV `.app.txt` bundle (`POCSAG.app.txt`) using the radio'
   - Leave the app with `BG:ON`, or set `MODULATION -> POCSAG` on the main screen to keep decoding in the background.
   - On a matching message: wakes the screen & backlight, flashes the green LED 3x, shows the top-bar envelope (`APP_Notify`), displays a 21-character bottom banner on the main screen for 8 seconds (`APP_ModeSay`), and plays an optional pager alert beep (`RADIO_Beep`).
 
+## New in v1.6
+
+- **The TX message now survives a power cycle.** Up to v1.5 the message typed with \`*\` on MSG (or loaded from a received page) lived only in RAM, so the TX tester fell back to the built-in test text (\`12345\`) after the radio was switched off. It is now part of the app's flash record (up to 12 characters).
+- **Saves are written as soon as OpenUV allows.** The app retries every foreground tick instead of waiting 6 s, so a change is no longer lost when you leave the app or switch off right after it.
+- **Build-time defaults for your own bundle:** \`python3 tools/make_bundle.py -D POCSAG_DEFAULT_RIC=1234567u -D POCSAG_DEFAULT_MSG='"123456"' MY.app.txt\` builds a bundle whose fresh record starts with that RIC and message (records from v1.5 or older keep their settings and get the default message).
+- Note: OpenUV only keeps settings for an app installed on the shelf; an app run without installing it starts from defaults each time.
+
 ## New in v1.5
 
 - `*` on the `MSG` field (TX, `TYPE:NUM`) opens the numeric message editor directly; `#` still works from any field.

@@ -80,7 +80,6 @@ typedef struct {
 	uint8_t       tx_fld;
 	uint8_t       help_pg;
 	bool          dirty;      /* settings changed, not yet saved */
-	uint32_t      save_at;
 	uint8_t       help_ret;
 	char          tx_custom[40];
 	/* Exact clone of a received message (raw codewords) */
@@ -192,7 +191,17 @@ static const char *tx_payload_str(const Work *w)
 		return "(TONE ONLY)";
 	if (w->tx_use_custom && w->tx_custom[0])
 		return w->tx_custom;
-	return w->st.tx_type == POCSAG_TYPE_NUM ? "12345" : "TEST SA0RUN";
+	if (w->st.tx_use_msg && w->st.tx_msg[0])
+		return w->st.tx_msg;
+	return w->st.tx_type == POCSAG_TYPE_NUM ? "12345" : "TEST N0CALL";
+}
+
+/* the message the numeric editor starts from */
+static const char *tx_msg_edit(const Work *w)
+{
+	if (w->tx_use_custom)
+		return w->tx_custom;
+	return w->st.tx_use_msg ? w->st.tx_msg : "";
 }
 
 /* ---- persistent flash storage (SYS_FEATURE_STORE) ---- */
@@ -838,6 +847,8 @@ static AppsResult_t key_input(Work *w, KEY_Code_t k)
 		} else if (w->in_kind == INPUT_TX_NUM) {
 			Put(w->tx_custom, w->in_buf);
 			w->tx_use_custom = w->in_len > 0u;
+			pocsag_store_set_msg(&w->st, w->in_buf);   /* kept in flash across power cycles */
+			store_save(w);
 		}
 		w->view = w->in_ret_view;
 	}
@@ -855,6 +866,7 @@ static void load_tx(Work *w, const PocsagMsg_t *m)
 	w->tx_status[0] = 0;
 	msg_text(m, w->tx_custom, sizeof w->tx_custom, m->type == POCSAG_TYPE_ALPHA);
 	w->tx_use_custom = m->type != POCSAG_TYPE_TONE && w->tx_custom[0];
+	pocsag_store_set_msg(&w->st, w->tx_use_custom ? w->tx_custom : "");
 	memcpy(&w->clone, m, sizeof w->clone);
 	w->cl_valid = m->addr_cw != 0;
 	w->cl_raw = true;
@@ -933,11 +945,12 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 			break;
 		case TX_FLD_MSG:
 			if (w->st.tx_type == POCSAG_TYPE_NUM) {
-				start_input(w, INPUT_TX_NUM, VIEW_TX, 16, w->tx_use_custom ? w->tx_custom : "");
+				start_input(w, INPUT_TX_NUM, VIEW_TX, POCSAG_TX_MSG_MAX, tx_msg_edit(w));
 				return APPS_STAY;
 			}
 			w->cl_valid = false;
 			w->tx_use_custom = false;
+			w->st.tx_use_msg = 0u;
 			break;
 		default:
 			break;
@@ -963,7 +976,7 @@ static AppsResult_t key_tx(Work *w, KEY_Code_t k)
 		return APPS_STAY;
 	}
 	if (k == KEY_HASH && w->st.tx_type == POCSAG_TYPE_NUM) {
-		start_input(w, INPUT_TX_NUM, VIEW_TX, 16, w->tx_use_custom ? w->tx_custom : "");
+		start_input(w, INPUT_TX_NUM, VIEW_TX, POCSAG_TX_MSG_MAX, tx_msg_edit(w));
 		return APPS_STAY;
 	}
 	return APPS_STAY;
@@ -1218,10 +1231,10 @@ static AppsResult_t tick(bool full)
 		return APPS_STAY;
 	}
 	rx_poll(s_w);
-	if (s_w->dirty && gAppsUptimeMs >= s_w->save_at) {
-		s_w->save_at = gAppsUptimeMs + 6000u;
+	/* try every foreground tick: OpenUV refuses a save inside its 5 s gap without touching the flash,
+	 * so the change is written as soon as allowed instead of up to 6 s later (or never, if left first) */
+	if (s_w->dirty)
 		store_flush(s_w);
-	}
 	if (full || s_w->redraw) {
 		s_w->redraw = false;
 		switch (s_w->view) {
