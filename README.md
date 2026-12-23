@@ -145,3 +145,7 @@ make test    # Build & run 365 C unit-test assertions (BCH, BCD, ASCII, TX/RX lo
 make syntax  # Compile-check all C files against OpenUV headers with -Wall -Wextra -Werror
 make bundle  # Generate POCSAG.app.txt
 ```
+
+## Support
+
+If you find this project useful and want to support ongoing development, you can [buy me a coffee on Ko-fi](https://ko-fi.com/runestone74).
